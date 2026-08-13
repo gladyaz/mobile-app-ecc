@@ -1,391 +1,222 @@
-import { Image } from 'expo-image';
 import { router } from 'expo-router';
-import { SymbolView } from 'expo-symbols';
-import { useMemo, useState } from 'react';
-import {
-  ActivityIndicator,
-  FlatList,
-  Pressable,
-  ScrollView,
-  StyleSheet,
-  Text,
-  TextInput,
-  View,
-} from 'react-native';
+import { useCallback, useMemo, useState, type ReactElement } from 'react';
+import { StyleSheet, View } from 'react-native';
 
-import { FontFamily, Palette, Radius } from '@/constants/theme';
+import { Palette } from '@/constants/theme';
+import {
+  buildDiscoverCards,
+  filterDiscoverCardsByCategory,
+  rankDiscoverCards,
+  selectDiscoverCards,
+} from '@/features/discover/discover-catalog';
+import { DiscoverHeader } from '@/features/discover/discover-header';
+import {
+  DiscoverEmptyState,
+  DiscoverErrorState,
+  DiscoverGridSkeleton,
+} from '@/features/discover/discover-states';
+import {
+  DiscoverHomeView,
+  DiscoverNewView,
+  DiscoverRankingsView,
+  DiscoverSearchResultsView,
+} from '@/features/discover/discover-views';
+import { DISCOVER_SCREEN_PADDING, useDiscoverGrid } from '@/features/discover/use-discover-grid';
 import { useVideoCatalog } from '@/features/videos/video-catalog-provider';
-import {
-  getCategories,
-  searchVideos,
-  type VideoCategoryFilter,
-} from '@/services/videos/video-service';
+import { searchVideos, type VideoCategoryFilter } from '@/services/videos/video-service';
 import { useVideoInteractions } from '@/stores/video-interactions';
-import type { Video } from '@/types/video';
+import type { DiscoverSeriesCard, DiscoverTabKey } from '@/types/discover';
 
-const categoryFilters = getCategories();
-
+/**
+ * Discover: a poster-first catalog over the already-fetched `/videos/feed`
+ * response, with Discover-local Home / New / Rankings sub-navigation and
+ * search. No screen here mounts a video player, and no field is invented -
+ * see docs/discover-content-hub.md for the data sources behind each tab.
+ */
 export default function DiscoverScreen() {
   const [searchQuery, setSearchQuery] = useState('');
+  const [activeTab, setActiveTab] = useState<DiscoverTabKey>('home');
   const [selectedCategory, setSelectedCategory] = useState<VideoCategoryFilter>('All');
-  const { getLikeCount } = useVideoInteractions();
   const { videos, isLoading, error, refresh } = useVideoCatalog();
+  const { getLikeCount } = useVideoInteractions();
+  const grid = useDiscoverGrid();
 
-  const filteredVideos = useMemo(() => {
-    return searchVideos(videos, searchQuery, selectedCategory);
-  }, [videos, searchQuery, selectedCategory]);
+  const cards = useMemo(() => buildDiscoverCards(videos, getLikeCount), [videos, getLikeCount]);
+  const isSearching = searchQuery.trim().length > 0;
+
+  // Reuses the existing in-memory search unchanged - same matcher, same
+  // category argument the previous Discover screen passed - and maps the
+  // matching episodes onto their series cards, so badges and ordering stay
+  // identical to the rest of Discover.
+  const searchResults = useMemo(() => {
+    if (!isSearching) {
+      return [];
+    }
+
+    const matchedSeriesIds = new Set(
+      searchVideos(videos, searchQuery, selectedCategory).map((video) => video.seriesId)
+    );
+
+    return selectDiscoverCards(cards, matchedSeriesIds);
+  }, [cards, isSearching, searchQuery, selectedCategory, videos]);
+
+  const homeCards = useMemo(
+    () => filterDiscoverCardsByCategory(cards, selectedCategory),
+    [cards, selectedCategory]
+  );
+  const rankedCards = useMemo(() => rankDiscoverCards(cards), [cards]);
+
+  const handleSelectSeries = useCallback((seriesId: string) => {
+    router.push({ pathname: '/series/[id]', params: { id: seriesId } });
+  }, []);
+  const handleClearSearch = useCallback(() => setSearchQuery(''), []);
+  const handleResetCategory = useCallback(() => setSelectedCategory('All'), []);
+  // Search results replace the active tab's content, so selecting a tab has to
+  // leave search - otherwise the tab strip would show a selected tab whose
+  // content is not on screen.
+  const handleSelectTab = useCallback((tab: DiscoverTabKey) => {
+    setActiveTab(tab);
+    setSearchQuery('');
+  }, []);
 
   return (
     <View style={styles.container}>
-      <Text style={styles.title}>Discover</Text>
-      <View style={styles.searchBar}>
-        <SymbolView
-          name={{ ios: 'magnifyingglass', android: 'search', web: 'search' }}
-          size={18}
-          tintColor={Palette.textMuted}
-        />
-        <TextInput
-          autoCapitalize="none"
-          autoCorrect={false}
-          onChangeText={setSearchQuery}
-          placeholder="Cari judul drama…"
-          placeholderTextColor={Palette.textMuted}
-          style={styles.searchInput}
-          value={searchQuery}
-        />
-        {searchQuery.length > 0 ? (
-          <Pressable
-            accessibilityLabel="Hapus pencarian"
-            accessibilityRole="button"
-            onPress={() => setSearchQuery('')}
-            style={styles.clearButton}>
-            <SymbolView
-              name={{ ios: 'xmark', android: 'close', web: 'close' }}
-              size={12}
-              tintColor={Palette.textSecondary}
-            />
-          </Pressable>
-        ) : null}
-      </View>
-
-      <ScrollView
-        horizontal
-        contentContainerStyle={styles.categoryList}
-        style={styles.categoryScroller}
-        showsHorizontalScrollIndicator={false}>
-        {categoryFilters.map((category) => {
-          const isSelected = selectedCategory === category;
-
-          return (
-            <Pressable
-              accessibilityRole="button"
-              key={category}
-              onPress={() => {
-                setSelectedCategory(category);
-              }}
-              style={({ pressed }) => [
-                styles.categoryChip,
-                isSelected && styles.categoryChipSelected,
-                pressed && styles.buttonPressed,
-              ]}>
-              <Text style={[styles.categoryText, isSelected && styles.categoryTextSelected]}>
-                {category}
-              </Text>
-            </Pressable>
-          );
-        })}
-      </ScrollView>
-
-      <FlatList
-        data={filteredVideos}
-        keyExtractor={(item) => item.id}
-        contentContainerStyle={styles.resultList}
-        ListEmptyComponent={
-          isLoading ? (
-            <View style={styles.emptyState}>
-              <ActivityIndicator color={Palette.primary} size="large" />
-            </View>
-          ) : error ? (
-            <View style={styles.emptyState}>
-              <Text style={styles.emptyTitle}>Video gagal dimuat.</Text>
-              <Pressable
-                accessibilityRole="button"
-                onPress={refresh}
-                style={({ pressed }) => [styles.retryButton, pressed && styles.buttonPressed]}>
-                <Text style={styles.retryButtonText}>Retry</Text>
-              </Pressable>
-            </View>
-          ) : (
-            <View style={styles.emptyState}>
-              <View style={styles.emptyIconCircle}>
-                <SymbolView
-                  name={{ ios: 'magnifyingglass', android: 'search', web: 'search' }}
-                  size={26}
-                  tintColor={Palette.textMuted}
-                />
-              </View>
-              <Text style={styles.emptyTitle}>Tidak ada hasil</Text>
-              <Text style={styles.emptyDescription}>
-                Coba kata kunci lain atau pilih kategori yang berbeda.
-              </Text>
-              <Pressable
-                accessibilityRole="button"
-                onPress={() => {
-                  setSearchQuery('');
-                  setSelectedCategory('All');
-                }}
-                style={({ pressed }) => [styles.retryButton, pressed && styles.buttonPressed]}>
-                <Text style={styles.retryButtonText}>Reset pencarian</Text>
-              </Pressable>
-            </View>
-          )
-        }
-        renderItem={({ item }) => (
-          <DiscoverResultCard video={item} likeCount={getLikeCount(item)} />
-        )}
+      <DiscoverHeader
+        activeTab={activeTab}
+        isSearching={isSearching}
+        onChangeSearchQuery={setSearchQuery}
+        onSelectTab={handleSelectTab}
+        searchQuery={searchQuery}
       />
+      <View style={styles.content}>
+        {renderDiscoverContent({
+          activeTab,
+          cards,
+          error,
+          grid,
+          homeCards,
+          isLoading,
+          isSearching,
+          onClearSearch: handleClearSearch,
+          onResetCategory: handleResetCategory,
+          onRetry: refresh,
+          onSelectCategory: setSelectedCategory,
+          onSelectSeries: handleSelectSeries,
+          rankedCards,
+          searchQuery,
+          searchResults,
+          selectedCategory,
+        })}
+      </View>
     </View>
   );
 }
 
-type DiscoverResultCardProps = {
-  readonly video: Video;
-  readonly likeCount: number;
+type DiscoverContentProps = {
+  readonly activeTab: DiscoverTabKey;
+  readonly cards: readonly DiscoverSeriesCard[];
+  readonly error: Error | null;
+  readonly grid: ReturnType<typeof useDiscoverGrid>;
+  readonly homeCards: readonly DiscoverSeriesCard[];
+  readonly isLoading: boolean;
+  readonly isSearching: boolean;
+  readonly onClearSearch: () => void;
+  readonly onResetCategory: () => void;
+  readonly onRetry: () => void;
+  readonly onSelectCategory: (category: VideoCategoryFilter) => void;
+  readonly onSelectSeries: (seriesId: string) => void;
+  readonly rankedCards: readonly DiscoverSeriesCard[];
+  readonly searchQuery: string;
+  readonly searchResults: readonly DiscoverSeriesCard[];
+  readonly selectedCategory: VideoCategoryFilter;
 };
 
-export function DiscoverResultCard({ video, likeCount: _likeCount }: DiscoverResultCardProps) {
+/**
+ * Resolves the one state the user should see. A stale-but-populated catalog
+ * keeps rendering when a refresh fails, so a transient network error never
+ * blanks a screen the user was already browsing.
+ */
+function renderDiscoverContent({
+  activeTab,
+  cards,
+  error,
+  grid,
+  homeCards,
+  isLoading,
+  isSearching,
+  onClearSearch,
+  onResetCategory,
+  onRetry,
+  onSelectCategory,
+  onSelectSeries,
+  rankedCards,
+  searchQuery,
+  searchResults,
+  selectedCategory,
+}: DiscoverContentProps): ReactElement {
+  if (cards.length === 0) {
+    if (isLoading) {
+      return <DiscoverGridSkeleton grid={grid} />;
+    }
+
+    if (error) {
+      return <DiscoverErrorState onRetry={onRetry} />;
+    }
+
+    return (
+      <DiscoverEmptyState
+        actionLabel="Muat ulang"
+        description="Belum ada drama di katalog saat ini. Coba muat ulang beberapa saat lagi."
+        onAction={onRetry}
+        symbol={{ ios: 'film.stack', android: 'movie', web: 'movie' }}
+        title="Katalog masih kosong"
+      />
+    );
+  }
+
+  if (isSearching) {
+    return (
+      <DiscoverSearchResultsView
+        cards={searchResults}
+        grid={grid}
+        onClearSearch={onClearSearch}
+        onSelectCategory={onSelectCategory}
+        onSelectSeries={onSelectSeries}
+        searchQuery={searchQuery}
+        selectedCategory={selectedCategory}
+      />
+    );
+  }
+
+  if (activeTab === 'new') {
+    return <DiscoverNewView cards={cards} onSelectSeries={onSelectSeries} />;
+  }
+
+  if (activeTab === 'rankings') {
+    return <DiscoverRankingsView cards={rankedCards} grid={grid} onSelectSeries={onSelectSeries} />;
+  }
+
   return (
-    <Pressable
-      accessibilityRole="button"
-      onPress={() => router.push({ pathname: '/series/[id]', params: { id: video.seriesId } })}
-      style={({ pressed }) => [styles.resultCard, pressed && styles.buttonPressed]}>
-      <View style={styles.thumbnail}>
-        <Image contentFit="cover" source={{ uri: video.thumbnailUrl }} style={styles.thumbnailImage} />
-        <Text style={styles.thumbnailBadge}>EP {video.episodeNumber}</Text>
-      </View>
-      <View style={styles.resultBody}>
-        <Text numberOfLines={2} style={styles.resultTitle}>
-          {video.title}
-        </Text>
-        <View style={styles.resultMetaRow}>
-          <Text style={styles.episodeBadge}>EP {video.episodeNumber}</Text>
-          <Text style={styles.categoryPill}>{video.category}</Text>
-        </View>
-        <Text style={styles.channel}>{video.channelName}</Text>
-        <Text numberOfLines={2} style={styles.preview}>
-          {video.caption}
-        </Text>
-      </View>
-    </Pressable>
+    <DiscoverHomeView
+      cards={homeCards}
+      grid={grid}
+      onResetCategory={onResetCategory}
+      onSelectCategory={onSelectCategory}
+      onSelectSeries={onSelectSeries}
+      selectedCategory={selectedCategory}
+    />
   );
 }
 
 const styles = StyleSheet.create({
   container: {
     flex: 1,
-    paddingHorizontal: 16,
     paddingTop: 70,
+    paddingHorizontal: DISCOVER_SCREEN_PADDING,
     backgroundColor: Palette.background,
   },
-  title: {
-    fontSize: 26,
-    fontFamily: FontFamily.extraBold,
-    color: Palette.text,
-  },
-  searchBar: {
-    marginTop: 14,
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 10,
-    height: 48,
-    paddingHorizontal: 14,
-    borderRadius: Radius.lg,
-    borderWidth: 1,
-    borderColor: Palette.border,
-    backgroundColor: Palette.surface,
-  },
-  searchInput: {
+  content: {
     flex: 1,
-    fontSize: 14.5,
-    fontFamily: FontFamily.regular,
-    color: Palette.text,
-  },
-  clearButton: {
-    width: 28,
-    height: 28,
-    borderRadius: Radius.pill,
-    backgroundColor: Palette.surfaceMuted,
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
-  categoryList: {
-    alignItems: 'center',
-    gap: 8,
-    paddingVertical: 6,
-    paddingRight: 40,
-  },
-  categoryScroller: {
-    flexGrow: 0,
-    minHeight: 50,
     marginTop: 14,
-    marginBottom: 6,
-  },
-  categoryChip: {
-    height: 38,
-    paddingHorizontal: 15,
-    alignItems: 'center',
-    justifyContent: 'center',
-    borderWidth: 1,
-    borderColor: Palette.border,
-    borderRadius: Radius.pill,
-    backgroundColor: Palette.surface,
-  },
-  categoryChipSelected: {
-    borderColor: Palette.primary,
-    backgroundColor: Palette.primary,
-  },
-  categoryText: {
-    fontSize: 12.5,
-    fontFamily: FontFamily.bold,
-    color: Palette.textSecondary,
-  },
-  categoryTextSelected: {
-    color: Palette.text,
-  },
-  resultList: {
-    gap: 12,
-    paddingTop: 2,
-    paddingBottom: 120,
-  },
-  resultCard: {
-    flexDirection: 'row',
-    gap: 12,
-    padding: 10,
-    borderWidth: 1,
-    borderColor: Palette.border,
-    borderRadius: Radius.xl,
-    backgroundColor: Palette.surface,
-  },
-  thumbnail: {
-    width: 78,
-    height: 104,
-    borderRadius: Radius.md,
-    backgroundColor: Palette.backgroundElevated,
-    overflow: 'hidden',
-  },
-  thumbnailImage: {
-    width: '100%',
-    height: '100%',
-  },
-  thumbnailBadge: {
-    position: 'absolute',
-    left: 6,
-    bottom: 6,
-    fontSize: 9,
-    fontFamily: FontFamily.extraBold,
-    color: Palette.text,
-    backgroundColor: 'rgba(13, 13, 15, 0.75)',
-    borderRadius: 5,
-    paddingHorizontal: 5,
-    paddingVertical: 2,
-    overflow: 'hidden',
-  },
-  resultBody: {
-    flex: 1,
-    minWidth: 0,
-    justifyContent: 'center',
-    gap: 5,
-  },
-  resultTitle: {
-    fontSize: 14.5,
-    lineHeight: 19,
-    fontFamily: FontFamily.extraBold,
-    color: Palette.text,
-  },
-  resultMetaRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 6,
-  },
-  episodeBadge: {
-    fontSize: 10,
-    fontFamily: FontFamily.bold,
-    color: Palette.primaryHover,
-    backgroundColor: 'rgba(255, 122, 26, 0.14)',
-    borderRadius: 5,
-    paddingHorizontal: 7,
-    paddingVertical: 2.5,
-    overflow: 'hidden',
-  },
-  categoryPill: {
-    fontSize: 10.5,
-    fontFamily: FontFamily.semiBold,
-    color: Palette.textSecondary,
-    borderWidth: 1,
-    borderColor: Palette.border,
-    borderRadius: 5,
-    paddingHorizontal: 7,
-    paddingVertical: 2,
-    overflow: 'hidden',
-  },
-  channel: {
-    fontSize: 11,
-    fontFamily: FontFamily.bold,
-    color: Palette.textMuted,
-  },
-  preview: {
-    fontSize: 11.5,
-    lineHeight: 16,
-    fontFamily: FontFamily.regular,
-    color: Palette.textSecondary,
-  },
-  emptyState: {
-    alignItems: 'center',
-    justifyContent: 'center',
-    gap: 10,
-    paddingVertical: 56,
-    paddingHorizontal: 32,
-  },
-  emptyIconCircle: {
-    width: 72,
-    height: 72,
-    borderRadius: Radius.pill,
-    backgroundColor: Palette.surface,
-    borderWidth: 1,
-    borderColor: Palette.border,
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
-  emptyTitle: {
-    fontSize: 16,
-    fontFamily: FontFamily.extraBold,
-    color: Palette.text,
-  },
-  emptyDescription: {
-    fontSize: 13,
-    lineHeight: 18,
-    fontFamily: FontFamily.regular,
-    color: Palette.textSecondary,
-    textAlign: 'center',
-    maxWidth: 240,
-  },
-  retryButton: {
-    marginTop: 6,
-    height: 44,
-    paddingHorizontal: 20,
-    alignItems: 'center',
-    justifyContent: 'center',
-    borderRadius: Radius.md,
-    borderWidth: 1,
-    borderColor: Palette.border,
-    backgroundColor: Palette.surface,
-  },
-  retryButtonText: {
-    fontSize: 13,
-    fontFamily: FontFamily.bold,
-    color: Palette.text,
-  },
-  buttonPressed: {
-    opacity: 0.72,
   },
 });

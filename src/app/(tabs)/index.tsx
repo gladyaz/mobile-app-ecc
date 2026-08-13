@@ -65,6 +65,14 @@ export default function HomeScreen() {
   // inside DramaFeedItem) so the preference survives each item unmounting
   // as it scrolls out of the FlatList's render window.
   const [isMuted, setIsMuted] = useState(Platform.OS === 'web');
+  // Immersive/clean display: whether the per-item playback chrome (title,
+  // metadata, action rail, top-right overlays) is shown. Lifted here for
+  // the same reason as isMuted - it's ONE feed-wide presentational mode
+  // shared by two entry points (single tap on the video surface and the
+  // playback-settings sheet's "Immersive Mode" switch), and it must
+  // survive items recycling out of the FlatList render window. Toggling it
+  // never touches any player instance.
+  const [isChromeVisible, setIsChromeVisible] = useState(true);
   const requestedVideoIsInCatalog =
     requestedVideoId != null && videos.some((video) => video.id === requestedVideoId);
   const resolvedActiveVideoId =
@@ -245,6 +253,7 @@ export default function HomeScreen() {
           isLiked={interaction.isLiked}
           isSaved={interaction.isSaved}
           isMuted={isMuted}
+          isChromeVisible={isChromeVisible}
           likeCount={getLikeCount(item)}
           nextEpisode={nextEpisode}
           firstFreeEpisodeInSeries={firstFreeEpisodeInSeries}
@@ -263,6 +272,9 @@ export default function HomeScreen() {
           }}
           onToggleMute={() => {
             setIsMuted((current) => !current);
+          }}
+          onToggleChrome={() => {
+            setIsChromeVisible((current) => !current);
           }}
           onRecordProgress={(positionSeconds, durationSeconds) => {
             recordProgress(
@@ -290,6 +302,7 @@ export default function HomeScreen() {
       toggleSave,
       showToast,
       isMuted,
+      isChromeVisible,
     ]
   );
 

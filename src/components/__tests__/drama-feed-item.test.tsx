@@ -1,6 +1,7 @@
 import { render, fireEvent, act } from '@testing-library/react-native';
 import { router } from 'expo-router';
 import type { ReactElement } from 'react';
+import { useState } from 'react';
 import { Platform } from 'react-native';
 
 import { DramaFeedItem } from '@/components/drama-feed-item';
@@ -11,9 +12,32 @@ function renderFeedItem(ui: ReactElement) {
   return render(ui);
 }
 
-jest.mock('expo', () => ({
-  useEvent: jest.fn((_player: unknown, _eventName: string, defaultValue: unknown) => defaultValue),
-}));
+// Models the real hook's contract: returns the default until the player
+// emits the named event, then returns the emitted payload. Tests trigger
+// emissions through the mock player's __emit helper (see the expo-video
+// mock below), which is how "the native side confirmed the change" is
+// simulated - e.g. proving the sheet's selected speed pill tracks the
+// player's actual playbackRate event rather than an optimistic copy.
+jest.mock('expo', () => {
+  // eslint-disable-next-line @typescript-eslint/no-require-imports
+  const ReactModule = require('react');
+
+  return {
+    useEvent: jest.fn((player: unknown, eventName: string, defaultValue: unknown) => {
+      const [payload, setPayload] = ReactModule.useState(defaultValue);
+
+      ReactModule.useEffect(() => {
+        const listenerHost = player as {
+          __addMockListener?: (event: string, listener: (value: unknown) => void) => () => void;
+        } | null;
+
+        return listenerHost?.__addMockListener?.(eventName, setPayload);
+      }, [player, eventName]);
+
+      return payload;
+    }),
+  };
+});
 
 jest.mock('expo-router', () => ({
   router: { push: jest.fn() },
@@ -35,6 +59,14 @@ jest.mock('expo-screen-orientation', () => ({
 jest.mock('expo-symbols', () => ({
   SymbolView: 'SymbolView',
 }));
+
+// The component reads the top safe-area inset to place the overflow button
+// below the notch/status bar; the library's official jest mock supplies
+// zero insets, which is all these layout-independent tests need.
+jest.mock('react-native-safe-area-context', () =>
+  // eslint-disable-next-line @typescript-eslint/no-require-imports
+  require('react-native-safe-area-context/jest/mock').default
+);
 
 // Phase 10, work unit 10-M2: the player now attaches an access token to the
 // video source's headers (see drama-feed-item.tsx), and the "next episode"
@@ -66,17 +98,63 @@ let mockLatestVideoViewProps: {
   onFullscreenEnter?: () => void;
   onFullscreenExit?: () => void;
 } = {};
+const mockEnterFullscreen = jest.fn(() => Promise.resolve());
 const mockExitFullscreen = jest.fn(() => Promise.resolve());
+
+type MockVideoPlayer = {
+  loop: boolean;
+  muted: boolean;
+  playing: boolean;
+  playbackRate: number;
+  play: jest.Mock;
+  pause: jest.Mock;
+  replaceAsync: jest.Mock;
+  __addMockListener: (event: string, listener: (value: unknown) => void) => () => void;
+  __emit: (event: string, payload: unknown) => void;
+};
 
 jest.mock('expo-video', () => {
   // eslint-disable-next-line @typescript-eslint/no-require-imports
   const ReactModule = require('react');
 
   return {
+    // Mirrors the real hook's key contract: ONE stable player instance per
+    // component mount, regardless of how many times the component
+    // re-renders. The chrome-toggle/source-identity regression tests below
+    // rely on this fidelity - a per-render instance would make "the player
+    // was never recreated" impossible to assert.
     useVideoPlayer: jest.fn((_source: unknown, configure?: (player: unknown) => void) => {
-      const player = { loop: false, muted: false, playing: false, play: jest.fn(), pause: jest.fn() };
-      configure?.(player);
-      return player;
+      const playerRef = ReactModule.useRef(null);
+
+      if (!playerRef.current) {
+        const listeners = new Map<string, Set<(value: unknown) => void>>();
+        const player = {
+          loop: false,
+          muted: false,
+          playing: false,
+          playbackRate: 1,
+          play: jest.fn(),
+          pause: jest.fn(),
+          replaceAsync: jest.fn(() => Promise.resolve()),
+          __addMockListener: (event: string, listener: (value: unknown) => void) => {
+            const eventListeners = listeners.get(event) ?? new Set();
+
+            eventListeners.add(listener);
+            listeners.set(event, eventListeners);
+
+            return () => {
+              eventListeners.delete(listener);
+            };
+          },
+          __emit: (event: string, payload: unknown) => {
+            listeners.get(event)?.forEach((listener) => listener(payload));
+          },
+        };
+        configure?.(player);
+        playerRef.current = player;
+      }
+
+      return playerRef.current;
     }),
     VideoView: ReactModule.forwardRef(
       (
@@ -85,7 +163,7 @@ jest.mock('expo-video', () => {
       ) => {
         mockLatestVideoViewProps = props;
         ReactModule.useImperativeHandle(ref, () => ({
-          enterFullscreen: jest.fn(() => Promise.resolve()),
+          enterFullscreen: mockEnterFullscreen,
           exitFullscreen: mockExitFullscreen,
         }));
         return null;
@@ -174,12 +252,48 @@ const baseProps = {
   isLiked: false,
   isSaved: false,
   isMuted: false,
+  isChromeVisible: true,
   likeCount: 12800,
   onShare: jest.fn(),
   onToggleLike: jest.fn(),
   onToggleSave: jest.fn(),
   onToggleMute: jest.fn(),
+  onToggleChrome: jest.fn(),
 };
+
+function getStablePlayer(): MockVideoPlayer {
+  const { useVideoPlayer } = jest.requireMock<typeof import('expo-video')>('expo-video');
+
+  return (useVideoPlayer as jest.Mock).mock.results.at(-1)?.value as MockVideoPlayer;
+}
+
+/**
+ * Owns isChromeVisible the way HomeScreen does (single lifted state, one
+ * toggle callback shared by the tap surface AND the sheet's Immersive
+ * switch), so tests can exercise the full hide -> restore cycle through
+ * real presses instead of prop rewiring.
+ */
+function ChromeStateHarness({
+  video,
+  initialChromeVisible = true,
+  isActive = true,
+}: {
+  video: Video;
+  initialChromeVisible?: boolean;
+  isActive?: boolean;
+}) {
+  const [isChromeVisible, setIsChromeVisible] = useState(initialChromeVisible);
+
+  return (
+    <DramaFeedItem
+      {...baseProps}
+      isActive={isActive}
+      isChromeVisible={isChromeVisible}
+      onToggleChrome={() => setIsChromeVisible((current) => !current)}
+      video={video}
+    />
+  );
+}
 
 describe('DramaFeedItem', () => {
   beforeEach(() => {
@@ -419,16 +533,24 @@ describe('DramaFeedItem', () => {
     });
   });
 
-  it('shows the Fullscreen button for a horizontal video', async () => {
+  it('offers Fullscreen inside the playback-settings sheet for a horizontal video', async () => {
     const video = buildVideo({ width: 1280, height: 720 });
-    const { getByText } = await renderFeedItem(<DramaFeedItem video={video} {...baseProps} />);
+    const { getByLabelText, getByText } = await renderFeedItem(
+      <DramaFeedItem video={video} {...baseProps} />
+    );
+
+    await fireEvent.press(getByLabelText('Playback settings'));
 
     expect(getByText('Fullscreen')).toBeTruthy();
   });
 
-  it('does not show the Fullscreen button for a vertical video', async () => {
+  it('does not offer Fullscreen in the sheet for a vertical video', async () => {
     const video = buildVideo({ width: 720, height: 1280 });
-    const { queryByText } = await renderFeedItem(<DramaFeedItem video={video} {...baseProps} />);
+    const { getByLabelText, queryByText } = await renderFeedItem(
+      <DramaFeedItem video={video} {...baseProps} />
+    );
+
+    await fireEvent.press(getByLabelText('Playback settings'));
 
     expect(queryByText('Fullscreen')).toBeNull();
   });
@@ -510,6 +632,273 @@ describe('DramaFeedItem', () => {
       process.removeListener('unhandledRejection', unhandledRejectionSpy);
       Platform.OS = originalOS;
     }
+  });
+
+  describe('immersive / clean display (chrome toggle)', () => {
+    it('renders the vertical three-dot kebab as the overflow trigger', async () => {
+      const video = buildVideo();
+      const { getByLabelText, getByTestId } = await renderFeedItem(
+        <DramaFeedItem video={video} {...baseProps} />
+      );
+
+      expect(getByLabelText('Playback settings')).toBeTruthy();
+
+      // Drawn as a COLUMN of three dots (kebab), never a horizontal
+      // ellipsis: the container must not lay its dots out in a row.
+      const kebab = getByTestId('overflow-kebab-vertical');
+
+      expect(kebab.children).toHaveLength(3);
+      expect(kebab.props.style?.flexDirection).not.toBe('row');
+    });
+
+    it('hides chrome on a single surface tap and restores it on a second tap', async () => {
+      const video = buildVideo();
+      const { getByLabelText, getByText, queryByText, queryByLabelText } = await renderFeedItem(
+        <ChromeStateHarness video={video} />
+      );
+
+      // Chrome starts visible: title, rail, and overflow trigger present.
+      expect(getByText(video.title)).toBeTruthy();
+      expect(getByLabelText('Like')).toBeTruthy();
+      expect(getByLabelText('Playback settings')).toBeTruthy();
+
+      await fireEvent.press(getByLabelText('Hide video overlays', { includeHiddenElements: true }));
+
+      // RNTL excludes accessibility-hidden elements from queries, so the
+      // chrome genuinely disappearing here proves both the visual and the
+      // screen-reader side of immersive mode.
+      expect(queryByText(video.title)).toBeNull();
+      expect(queryByLabelText('Like')).toBeNull();
+      expect(queryByLabelText('Playback settings')).toBeNull();
+
+      await fireEvent.press(getByLabelText('Show video overlays'));
+
+      expect(getByText(video.title)).toBeTruthy();
+      expect(getByLabelText('Like')).toBeTruthy();
+      expect(getByLabelText('Playback settings')).toBeTruthy();
+    });
+
+    it('keeps hidden chrome untouchable so taps fall through to the restore surface', async () => {
+      const video = buildVideo();
+      const { getByLabelText, getByTestId } = await renderFeedItem(
+        <ChromeStateHarness video={video} initialChromeVisible={false} />
+      );
+
+      const chromeLayer = getByTestId('playback-chrome-layer', { includeHiddenElements: true });
+      const chromeLayerStyle = chromeLayer.props.style;
+      const flattenedStyle = Array.isArray(chromeLayerStyle)
+        ? Object.assign({}, ...chromeLayerStyle.flat())
+        : chromeLayerStyle;
+
+      expect(flattenedStyle.pointerEvents).toBe('none');
+      expect(chromeLayer.props.accessibilityElementsHidden).toBe(true);
+      expect(getByLabelText('Show video overlays')).toBeTruthy();
+    });
+
+    it('does not pause the player when chrome is hidden', async () => {
+      const video = buildVideo();
+      const { getByLabelText } = await renderFeedItem(<ChromeStateHarness video={video} />);
+      const player = getStablePlayer();
+
+      await fireEvent.press(getByLabelText('Hide video overlays', { includeHiddenElements: true }));
+
+      expect(player.pause).not.toHaveBeenCalled();
+    });
+
+    it('does not recreate the player or its source across a full chrome toggle cycle', async () => {
+      const { useVideoPlayer } = jest.requireMock<typeof import('expo-video')>('expo-video');
+      const video = buildVideo();
+      const { getByLabelText } = await renderFeedItem(<ChromeStateHarness video={video} />);
+
+      await fireEvent.press(getByLabelText('Hide video overlays', { includeHiddenElements: true }));
+      await fireEvent.press(getByLabelText('Show video overlays'));
+
+      const results = (useVideoPlayer as jest.Mock).mock.results;
+      const distinctPlayers = new Set(results.map((result) => result.value));
+
+      // Note: the mock caches per-mount, so this line alone can't catch a
+      // regression - the source-equality loop below is the real guard,
+      // because production's useVideoPlayer keys player identity on the
+      // serialized VALUE of the source (JSON.stringify), not its reference.
+      expect(distinctPlayers.size).toBe(1);
+
+      const player = getStablePlayer();
+
+      expect(player.replaceAsync).not.toHaveBeenCalled();
+
+      // Every render passed the identical source value - nothing ever
+      // asked the player to load anything new.
+      const sources = (useVideoPlayer as jest.Mock).mock.calls.map((call) => call[0]);
+
+      for (const source of sources) {
+        expect(source).toEqual(sources[0]);
+      }
+    });
+
+    it('leaves an inactive item\'s player completely alone when chrome toggles', async () => {
+      const video = buildVideo();
+      const { getByLabelText } = await renderFeedItem(
+        <ChromeStateHarness video={video} isActive={false} />
+      );
+      const player = getStablePlayer();
+
+      await fireEvent.press(getByLabelText('Hide video overlays', { includeHiddenElements: true }));
+      await fireEvent.press(getByLabelText('Show video overlays'));
+
+      expect(player.play).not.toHaveBeenCalled();
+      expect(player.pause).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('playback settings sheet', () => {
+    it('opens the sheet from the overflow trigger without pausing playback', async () => {
+      const video = buildVideo();
+      const { getByLabelText, getByText, queryByText } = await renderFeedItem(
+        <DramaFeedItem video={video} {...baseProps} />
+      );
+      const player = getStablePlayer();
+
+      expect(queryByText('Playback Settings')).toBeNull();
+
+      await fireEvent.press(getByLabelText('Playback settings'));
+
+      expect(getByText('Playback Settings')).toBeTruthy();
+      expect(player.pause).not.toHaveBeenCalled();
+      expect(player.replaceAsync).not.toHaveBeenCalled();
+    });
+
+    it('drives the existing player playbackRate state from the Speed entries', async () => {
+      const video = buildVideo();
+      const { getByLabelText } = await renderFeedItem(
+        <DramaFeedItem video={video} {...baseProps} />
+      );
+      const player = getStablePlayer();
+
+      await fireEvent.press(getByLabelText('Playback settings'));
+      await fireEvent.press(getByLabelText('Speed 1.5×'));
+
+      expect(player.playbackRate).toBe(1.5);
+      expect(player.pause).not.toHaveBeenCalled();
+      expect(player.replaceAsync).not.toHaveBeenCalled();
+    });
+
+    it('shares the exact same chrome state between the Immersive switch and the tap gesture', async () => {
+      const video = buildVideo();
+      const { getByLabelText, getByText, queryByText } = await renderFeedItem(
+        <ChromeStateHarness video={video} />
+      );
+
+      await fireEvent.press(getByLabelText('Playback settings'));
+      await fireEvent(getByLabelText('Immersive Mode'), 'valueChange', true);
+
+      // The switch closed the sheet and hid chrome via the SAME lifted
+      // state the tap gesture uses...
+      expect(queryByText('Playback Settings')).toBeNull();
+      expect(queryByText(video.title)).toBeNull();
+
+      // ...so a plain surface tap restores it.
+      await fireEvent.press(getByLabelText('Show video overlays'));
+
+      expect(getByText(video.title)).toBeTruthy();
+    });
+
+    it('reflects the player-confirmed speed as the selected sheet entry', async () => {
+      const video = buildVideo();
+      const { getByLabelText } = await renderFeedItem(
+        <DramaFeedItem video={video} {...baseProps} />
+      );
+      const player = getStablePlayer();
+
+      await fireEvent.press(getByLabelText('Playback settings'));
+      await fireEvent.press(getByLabelText('Speed 1.5×'));
+
+      // Both native platforms emit playbackRateChange from their rate
+      // setters; the sheet's selection must track that event (the player's
+      // real state), not an optimistic parallel copy.
+      await act(async () => {
+        player.__emit('playbackRateChange', { playbackRate: 1.5, oldPlaybackRate: 1 });
+      });
+
+      expect(getByLabelText('Speed 1.5×').props.accessibilityState.selected).toBe(true);
+      expect(getByLabelText('Speed 1×').props.accessibilityState.selected).toBe(false);
+      expect(getByLabelText('Speed 2×').props.accessibilityState.selected).toBe(false);
+    });
+
+    it('invokes the existing fullscreen action from the sheet Fullscreen entry, deferred on iOS until the sheet Modal finishes dismissing', async () => {
+      const video = buildVideo({ width: 1280, height: 720 });
+      const { getByLabelText, getByTestId } = await renderFeedItem(
+        <DramaFeedItem video={video} {...baseProps} />
+      );
+
+      await fireEvent.press(getByLabelText('Playback settings'));
+
+      // The host Modal element disappears from the tree the moment the
+      // sheet closes, so grab its onDismiss wiring while it's still open.
+      const sheetModalOnDismiss = getByTestId('playback-settings-modal').props.onDismiss as
+        | (() => void)
+        | undefined;
+
+      await fireEvent.press(getByLabelText('Fullscreen'));
+
+      // jest-expo runs as iOS: presenting fullscreen while the sheet Modal
+      // is mid-dismissal is a UIKit conflict, so the call must NOT happen
+      // synchronously with the press...
+      expect(mockEnterFullscreen).not.toHaveBeenCalled();
+
+      // ...but fires exactly once when the Modal reports its dismissal
+      // transition finished.
+      await act(async () => {
+        sheetModalOnDismiss?.();
+      });
+
+      expect(mockEnterFullscreen).toHaveBeenCalledTimes(1);
+    });
+
+    it('enters fullscreen immediately from the sheet on Android (no Modal onDismiss there)', async () => {
+      const originalOS = Platform.OS;
+      Platform.OS = 'android';
+
+      try {
+        const video = buildVideo({ width: 1280, height: 720 });
+        const { getByLabelText } = await renderFeedItem(
+          <DramaFeedItem video={video} {...baseProps} />
+        );
+
+        await fireEvent.press(getByLabelText('Playback settings'));
+        await fireEvent.press(getByLabelText('Fullscreen'));
+
+        expect(mockEnterFullscreen).toHaveBeenCalledTimes(1);
+      } finally {
+        Platform.OS = originalOS;
+      }
+    });
+  });
+
+  describe('social action rail', () => {
+    it('keeps exactly the social actions - Mute, Like, Save, Share - in the rail', async () => {
+      const video = buildVideo();
+      const { getByLabelText } = await renderFeedItem(
+        <DramaFeedItem video={video} {...baseProps} />
+      );
+
+      expect(getByLabelText('Mute')).toBeTruthy();
+      expect(getByLabelText('Like')).toBeTruthy();
+      expect(getByLabelText('Save')).toBeTruthy();
+      expect(getByLabelText('Share')).toBeTruthy();
+    });
+
+    it('no longer duplicates Fullscreen (or any playback setting) outside the sheet', async () => {
+      const video = buildVideo({ width: 1280, height: 720 });
+      const { queryByText, queryByLabelText } = await renderFeedItem(
+        <DramaFeedItem video={video} {...baseProps} />
+      );
+
+      // Sheet is closed: no Fullscreen or Speed entry anywhere on the feed
+      // surface - playback settings live exclusively behind the kebab.
+      expect(queryByText('Fullscreen')).toBeNull();
+      expect(queryByLabelText('Fullscreen')).toBeNull();
+      expect(queryByText(/1\.5×/)).toBeNull();
+    });
   });
 
   it('logs (without throwing) when the native orientation lock rejects for a real reason', async () => {

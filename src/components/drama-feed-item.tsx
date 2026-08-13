@@ -5,9 +5,19 @@ import * as ScreenOrientation from 'expo-screen-orientation';
 import { SymbolView } from 'expo-symbols';
 import { useVideoPlayer, VideoView } from 'expo-video';
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { Platform, Pressable, StyleSheet, Text, useWindowDimensions, View } from 'react-native';
+import {
+  Animated,
+  Platform,
+  Pressable,
+  StyleSheet,
+  Text,
+  useWindowDimensions,
+  View,
+} from 'react-native';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
 import { BrandMark } from '@/components/brand-mark';
+import { PlaybackSettingsSheet } from '@/components/playback-settings-sheet';
 import { PremiumPreviewModal } from '@/components/premium-preview-modal';
 import { FontFamily, Palette, Radius } from '@/constants/theme';
 import { trackEvent } from '@/services/analytics/analytics-queue';
@@ -18,9 +28,39 @@ import { useEntitlement } from '@/stores/entitlement';
 import type { Episode } from '@/types/series';
 import type { Video } from '@/types/video';
 
+// GESTURE MAP (feed video surface) - keep this table current:
+//   single tap on open video surface  -> toggle chrome (immersive/clean
+//                                        display); purely presentational,
+//                                        never touches the player
+//   center play/pause button (76x76)  -> explicit play/pause intent
+//                                        (pre-existing, unchanged)
+//   tap on metadata block             -> navigate to Series Detail
+//                                        (pre-existing, unchanged)
+//   tap "Lebih banyak/sedikit"        -> expand/collapse caption
+//                                        (pre-existing, unchanged)
+//   vertical swipe                    -> feed paging (FlatList, unchanged)
+//   top-right vertical-ellipsis       -> open Playback Settings sheet
+// There is no double-tap or long-press gesture in this feed, so the
+// single-tap chrome toggle introduces no gesture conflict: play/pause has
+// always been the dedicated center button, never a whole-surface tap.
+
 // How often the player emits a timeUpdate event, used to drive the
 // bottom playback-progress bar - a throttle, not per-frame.
 const TIME_UPDATE_INTERVAL_SECONDS = 0.25;
+
+// Duration of the chrome (overlay UI) fade when entering/leaving the
+// immersive clean display. Subtle by design - the video itself is never
+// interrupted by this purely visual transition.
+const CHROME_FADE_DURATION_MS = 200;
+
+// Layout for the top-right overlay column: the vertical-ellipsis overflow
+// button sits first (a 48pt hit target, below the safe-area inset so it
+// never collides with the status bar/notch), and the pre-existing
+// "Episode Berikutnya" button stacks below it instead of its old
+// hardcoded top: 54 slot.
+const OVERLAY_TOP_GAP = 8;
+const OVERFLOW_BUTTON_SIZE = 48;
+const NEXT_EPISODE_TOP_GAP = 10;
 
 // useBottomTabBarHeight() (re-exported from expo-router's own vendored
 // react-navigation/bottom-tabs) returns the tab bar's actual rendered
@@ -81,6 +121,11 @@ type DramaFeedItemProps = {
   readonly isLiked: boolean;
   readonly isSaved: boolean;
   readonly isMuted: boolean;
+  // Whether the playback chrome (title/metadata, action rail, top-right
+  // overlays) is visible. Lifted to Home - like isMuted - so the tap
+  // gesture and the sheet's "Immersive Mode" switch share ONE state that
+  // survives items recycling in and out of the FlatList render window.
+  readonly isChromeVisible: boolean;
   readonly likeCount: number;
   readonly nextEpisode?: Episode;
   readonly firstFreeEpisodeInSeries?: Episode;
@@ -89,6 +134,7 @@ type DramaFeedItemProps = {
   readonly onToggleLike: () => void;
   readonly onToggleSave: () => void;
   readonly onToggleMute: () => void;
+  readonly onToggleChrome: () => void;
   readonly onRecordProgress?: (positionSeconds: number, durationSeconds?: number) => void;
 };
 
@@ -108,6 +154,7 @@ export function DramaFeedItem({
   isLiked,
   isSaved,
   isMuted,
+  isChromeVisible,
   likeCount,
   nextEpisode,
   firstFreeEpisodeInSeries,
@@ -116,9 +163,11 @@ export function DramaFeedItem({
   onToggleLike,
   onToggleSave,
   onToggleMute,
+  onToggleChrome,
   onRecordProgress,
 }: DramaFeedItemProps) {
   const tabBarHeight = useBottomTabBarHeight();
+  const insets = useSafeAreaInsets();
   const { width: windowWidth } = useWindowDimensions();
   const isWideLayout = windowWidth >= WIDE_LAYOUT_BREAKPOINT;
   const metadataBottomOffset = tabBarHeight + BOTTOM_GAP;
@@ -132,6 +181,7 @@ export function DramaFeedItem({
   const [isManuallyPaused, setIsManuallyPaused] = useState(false);
   const [isInFullscreen, setIsInFullscreen] = useState(false);
   const [isPremiumModalVisible, setIsPremiumModalVisible] = useState(false);
+  const [isSettingsSheetVisible, setIsSettingsSheetVisible] = useState(false);
   const [isIndicatorVisible, setIsIndicatorVisible] = useState(true);
   const [isCaptionExpanded, setIsCaptionExpanded] = useState(false);
   // Phase 10, work unit 10-B3 (backend) / 10-M2 (mobile): `GET
@@ -177,6 +227,14 @@ export function DramaFeedItem({
     error: undefined,
   });
   const { videoTrack } = useEvent(player, 'videoTrackChange', { videoTrack: null });
+  // The player's own playbackRate is the single source of truth for speed;
+  // the settings sheet is just a UI entry point over it. Subscribing to the
+  // player event (rather than mirroring the rate into React state) means
+  // speed can never drift from what the player is actually doing.
+  const { playbackRate } = useEvent(player, 'playbackRateChange', {
+    playbackRate: player.playbackRate,
+    oldPlaybackRate: player.playbackRate,
+  });
   const { currentTime: playbackPositionSeconds } = useEvent(player, 'timeUpdate', {
     currentTime: player.currentTime,
     currentLiveTimestamp: null,
@@ -408,8 +466,104 @@ export function DramaFeedItem({
   }, [isPlaying, player, flushProgress]);
 
   const handleEnterFullscreen = useCallback(() => {
-    void videoViewRef.current?.enterFullscreen();
+    videoViewRef.current?.enterFullscreen().catch((fullscreenError: unknown) => {
+      if (__DEV__) {
+        console.warn('[DramaFeedItem] Failed to enter fullscreen.', fullscreenError);
+      }
+    });
   }, []);
+
+  // Chrome visibility is purely presentational: this animated opacity (and
+  // the pointerEvents/accessibility flags on the chrome layer below) are
+  // the ONLY things that change when toggling immersive display. The
+  // player, its source, position, speed, and the active item are never
+  // touched from this path. Lazy useState (not useRef.current, which the
+  // react-hooks/refs rule forbids reading during render) keeps ONE stable
+  // Animated.Value for the component's lifetime.
+  const [chromeOpacity] = useState(() => new Animated.Value(isChromeVisible ? 1 : 0));
+
+  useEffect(() => {
+    Animated.timing(chromeOpacity, {
+      toValue: isChromeVisible ? 1 : 0,
+      duration: CHROME_FADE_DURATION_MS,
+      useNativeDriver: true,
+    }).start();
+  }, [isChromeVisible, chromeOpacity]);
+
+  const handleOpenSettingsSheet = useCallback(() => {
+    setIsSettingsSheetVisible(true);
+  }, []);
+
+  const handleCloseSettingsSheet = useCallback(() => {
+    setIsSettingsSheetVisible(false);
+  }, []);
+
+  const handleSelectPlaybackRate = useCallback(
+    (rate: number) => {
+      // Direct property assignment is expo-video's speed API - it affects
+      // only this item's player and never pauses/reloads the source.
+      // Deliberately per-video scope (unlike the lifted isMuted /
+      // isChromeVisible): the slice's contract is "changing speed affects
+      // only the active player," so the rate intentionally resets to 1x on
+      // a fresh player rather than silently fast-forwarding every
+      // subsequent episode.
+      // eslint-disable-next-line react-hooks/immutability
+      player.playbackRate = rate;
+    },
+    [player]
+  );
+
+  // The sheet's "Immersive Mode" switch drives the exact same lifted state
+  // as the tap gesture (one implementation, two entry points). Closing the
+  // sheet on toggle lets the user immediately see the chrome change.
+  const handleToggleImmersiveFromSheet = useCallback(() => {
+    setIsSettingsSheetVisible(false);
+    onToggleChrome();
+  }, [onToggleChrome]);
+
+  // Same fullscreen function the feed has always used - the sheet is just
+  // its new (only) entry point. On iOS, presenting the native fullscreen
+  // view controller while the sheet Modal is still animating its dismissal
+  // is a UIKit presentation conflict ("presentation in progress"), so the
+  // actual enterFullscreen call is deferred to the Modal's onDismiss
+  // (which fires only after the dismissal transition completes, and only
+  // exists on iOS). Other platforms don't contend for that presentation
+  // stack and enter immediately.
+  const pendingFullscreenRef = useRef(false);
+
+  const handleEnterFullscreenFromSheet = useCallback(() => {
+    if (Platform.OS === 'ios') {
+      pendingFullscreenRef.current = true;
+      setIsSettingsSheetVisible(false);
+      return;
+    }
+
+    setIsSettingsSheetVisible(false);
+    handleEnterFullscreen();
+  }, [handleEnterFullscreen]);
+
+  const handleSettingsSheetDismissed = useCallback(() => {
+    if (!pendingFullscreenRef.current) {
+      return;
+    }
+
+    pendingFullscreenRef.current = false;
+    handleEnterFullscreen();
+  }, [handleEnterFullscreen]);
+
+  // If playback errors while the sheet is open, the sheet unmounts (see
+  // the render gate below) - drop the "open" flag too, so a later
+  // error-recovery render doesn't resurrect a sheet nobody asked for.
+  // Setting state here is deliberate sync-with-an-external-system: the
+  // trigger is the native player's status flipping to error, it runs only
+  // on that rare transition, and the single setState cannot cascade.
+  useEffect(() => {
+    if (hasPlaybackError) {
+      // eslint-disable-next-line react-hooks/set-state-in-effect
+      setIsSettingsSheetVisible(false);
+      pendingFullscreenRef.current = false;
+    }
+  }, [hasPlaybackError]);
 
   const handleNextEpisode = useCallback(() => {
     if (!nextEpisode) {
@@ -482,6 +636,26 @@ export function DramaFeedItem({
         )}
       </View>
 
+      {/* Whole-surface single-tap target for the immersive/clean display
+          toggle. Sits UNDER every interactive overlay (each overlay wins
+          the touch when visible), so it only receives taps on otherwise
+          open video area - and, with chrome hidden, taps anywhere outside
+          the center play/pause control. Rendered in the error state too so
+          feed-wide hidden chrome can always be restored. */}
+      <Pressable
+        accessibilityLabel={isChromeVisible ? 'Hide video overlays' : 'Show video overlays'}
+        accessibilityRole="button"
+        // While chrome is visible this full-bleed surface stays OUT of the
+        // screen-reader order - otherwise it would be the first stop on
+        // every feed item, ahead of Like/Save/Share (assistive users reach
+        // immersive mode through the sheet's labeled switch instead). Once
+        // chrome is hidden it becomes the accessible restore control.
+        accessible={!isChromeVisible}
+        importantForAccessibility={isChromeVisible ? 'no' : 'yes'}
+        onPress={onToggleChrome}
+        style={styles.chromeToggleSurface}
+      />
+
       {hasPlaybackError ? null : (
         <Pressable
           accessibilityRole="button"
@@ -499,31 +673,61 @@ export function DramaFeedItem({
         </Pressable>
       )}
 
-      {hasPlaybackError || !isHorizontal ? null : (
-        <Pressable
-          accessibilityRole="button"
-          onPress={handleEnterFullscreen}
-          style={({ pressed }) => [styles.fullscreenButton, pressed && styles.buttonPressed]}>
-          <Text style={styles.fullscreenText}>Fullscreen</Text>
-        </Pressable>
-      )}
-
-      {nextEpisode ? (
-        <Pressable
-          accessibilityRole="button"
-          onPress={handleNextEpisode}
-          style={({ pressed }) => [styles.nextEpisodeButton, pressed && styles.buttonPressed]}>
-          <Text style={styles.nextEpisodeText}>Episode Berikutnya</Text>
-        </Pressable>
-      ) : null}
-
       {hasPlaybackError ? null : (
         <View style={[styles.progressTrack, { bottom: metadataBottomOffset - BOTTOM_GAP }]}>
           <View style={[styles.progressFill, { width: `${playbackProgressRatio * 100}%` }]} />
         </View>
       )}
 
-      <View style={[styles.content, { bottom: metadataBottomOffset }]}>
+      {/* Everything inside this layer is "chrome": it fades as one unit
+          when toggling immersive display, stops receiving touches while
+          hidden (so taps fall through to the surface toggle above), and is
+          hidden from screen readers while invisible. The thin progress bar
+          and the center play/pause control are deliberately NOT chrome -
+          they are core playback feedback/controls. */}
+      <Animated.View
+        accessibilityElementsHidden={!isChromeVisible}
+        importantForAccessibility={isChromeVisible ? 'auto' : 'no-hide-descendants'}
+        testID="playback-chrome-layer"
+        style={[
+          styles.chromeLayer,
+          { opacity: chromeOpacity, pointerEvents: isChromeVisible ? 'box-none' : 'none' },
+        ]}>
+        {hasPlaybackError ? null : (
+          <Pressable
+            accessibilityLabel="Playback settings"
+            accessibilityRole="button"
+            accessibilityState={{ expanded: isSettingsSheetVisible }}
+            onPress={handleOpenSettingsSheet}
+            style={({ pressed }) => [
+              styles.overflowButton,
+              { top: insets.top + OVERLAY_TOP_GAP },
+              pressed && styles.buttonPressed,
+            ]}>
+            {/* Vertical three-dot (kebab) glyph, drawn as stacked dots so it
+                can never render as a horizontal ellipsis on any platform. */}
+            <View style={styles.overflowKebab} testID="overflow-kebab-vertical">
+              <View style={styles.overflowKebabDot} />
+              <View style={styles.overflowKebabDot} />
+              <View style={styles.overflowKebabDot} />
+            </View>
+          </Pressable>
+        )}
+
+        {nextEpisode ? (
+          <Pressable
+            accessibilityRole="button"
+            onPress={handleNextEpisode}
+            style={({ pressed }) => [
+              styles.nextEpisodeButton,
+              { top: insets.top + OVERLAY_TOP_GAP + OVERFLOW_BUTTON_SIZE + NEXT_EPISODE_TOP_GAP },
+              pressed && styles.buttonPressed,
+            ]}>
+            <Text style={styles.nextEpisodeText}>Episode Berikutnya</Text>
+          </Pressable>
+        ) : null}
+
+        <View style={[styles.content, { bottom: metadataBottomOffset }]}>
         <Pressable
           accessibilityRole="button"
           onPress={() =>
@@ -627,13 +831,27 @@ export function DramaFeedItem({
             />
           </Pressable>
         </View>
-      </View>
+        </View>
+      </Animated.View>
 
       <PremiumPreviewModal
         onDismiss={() => setIsPremiumModalVisible(false)}
         onGoToFreeEpisode={firstFreeEpisodeInSeries ? handleGoToFreeEpisode : undefined}
         visible={isPremiumModalVisible}
       />
+
+      {hasPlaybackError ? null : (
+        <PlaybackSettingsSheet
+          isImmersive={!isChromeVisible}
+          onClose={handleCloseSettingsSheet}
+          onDismissed={handleSettingsSheetDismissed}
+          onEnterFullscreen={isHorizontal ? handleEnterFullscreenFromSheet : undefined}
+          onSelectPlaybackRate={handleSelectPlaybackRate}
+          onToggleImmersive={handleToggleImmersiveFromSheet}
+          playbackRate={playbackRate}
+          visible={isSettingsSheetVisible}
+        />
+      )}
     </View>
   );
 }
@@ -697,25 +915,53 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     justifyContent: 'center',
   },
-  fullscreenButton: {
+  chromeToggleSurface: {
     position: 'absolute',
-    top: 54,
-    left: 18,
-    minWidth: 74,
-    alignItems: 'center',
-    paddingHorizontal: 10,
-    paddingVertical: 8,
-    borderRadius: Radius.sm,
-    backgroundColor: 'rgba(0, 0, 0, 0.45)',
+    top: 0,
+    right: 0,
+    bottom: 0,
+    left: 0,
   },
-  fullscreenText: {
-    fontSize: 13,
-    fontFamily: FontFamily.bold,
-    color: Palette.text,
+  chromeLayer: {
+    position: 'absolute',
+    top: 0,
+    right: 0,
+    bottom: 0,
+    left: 0,
+  },
+  overflowButton: {
+    position: 'absolute',
+    right: 12,
+    width: OVERFLOW_BUTTON_SIZE,
+    height: OVERFLOW_BUTTON_SIZE,
+    alignItems: 'center',
+    justifyContent: 'center',
+    borderRadius: Radius.pill,
+    // Light translucent scrim (NOT the old heavy 0.9-alpha circles): RN's
+    // shadow* styles are iOS-only, so Android needs a real backdrop for
+    // the white glyph to stay discoverable over bright footage. 45%
+    // alpha (matching the next-episode button) keeps the control quiet
+    // while clearing the 3:1 WCAG bar for UI glyphs even over pure-white
+    // frames, on both platforms.
+    backgroundColor: 'rgba(13, 13, 15, 0.45)',
+  },
+  overflowKebab: {
+    alignItems: 'center',
+    gap: 3.5,
+  },
+  overflowKebabDot: {
+    width: 4.5,
+    height: 4.5,
+    borderRadius: Radius.pill,
+    backgroundColor: '#fff',
+    // Extra iOS-only halo on top of the scrim; no-op on Android.
+    shadowColor: '#000',
+    shadowOpacity: 0.55,
+    shadowRadius: 2.5,
+    shadowOffset: { width: 0, height: 1 },
   },
   nextEpisodeButton: {
     position: 'absolute',
-    top: 54,
     right: 18,
     minWidth: 74,
     alignItems: 'center',
@@ -825,15 +1071,22 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     gap: 14,
   },
+  // Social rail buttons keep their full 48pt hit target but swap the old
+  // heavy 0.9-alpha dark circles for a much lighter 45% scrim. The scrim
+  // (rather than shadow alone) is what guarantees legibility on Android,
+  // where RN's shadow* styles don't render; the shadow adds an extra halo
+  // on iOS.
   actionButton: {
     width: 48,
     height: 48,
     alignItems: 'center',
     justifyContent: 'center',
     borderRadius: Radius.pill,
-    backgroundColor: 'rgba(24, 24, 27, 0.9)',
-    borderWidth: 1,
-    borderColor: Palette.border,
+    backgroundColor: 'rgba(13, 13, 15, 0.45)',
+    shadowColor: '#000',
+    shadowOpacity: 0.45,
+    shadowRadius: 3,
+    shadowOffset: { width: 0, height: 1 },
   },
   actionValue: {
     marginTop: 4,

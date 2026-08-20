@@ -48,3 +48,13 @@ example
 # commit message; kept out of history because they are ~62 MB of binary.
 assets/videos/
 assets/thumbnails/
+
+# Appium native QA (test/appium-native-smoke). Local, reproducible tooling
+# state - never committed:
+#   .appium-home        project-local APPIUM_HOME, so driver installs do not
+#                       contaminate the machine-global ~/.appium
+#   e2e/appium/artifacts Appium server logs + session dumps
+#   .env.e2e            QA account credentials (E2E_QA_EMAIL/E2E_QA_PASSWORD)
+.appium-home/
+e2e/appium/artifacts/
+.env.e2e

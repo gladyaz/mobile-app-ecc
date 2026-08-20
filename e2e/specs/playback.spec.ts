@@ -3,18 +3,22 @@ import {
   ensureChromeVisible,
   expectActiveFeedItemToBe,
   gotoTabbedRoute,
-  loginAsQaUser,
   playbackSettingsSheet,
+  tapOpenVideo,
 } from '../support/app';
 import { getFeed, selectUserFacingFeed } from '../support/backend';
 import {
+  AUTH_STATE_FILE,
   AUTO_CLEAR_DISPLAY_DELAY_MS,
   MISSING_CREDENTIALS_REASON,
-  QA_EMAIL,
-  QA_PASSWORD,
   hasQaCredentials,
 } from '../support/env';
 import { expect, test } from '../support/fixtures';
+import {
+  MISSING_CLIP_REASON,
+  hasSyntheticClip,
+  installSyntheticMediaStream,
+} from '../support/media';
 
 /**
  * Playback - WEB-TRUTHFUL SCOPE ONLY.
@@ -48,6 +52,17 @@ import { expect, test } from '../support/fixtures';
  * `support/fixtures.ts` answers every non-GET backend call locally and lists
  * what it blocked in the report.
  *
+ * THE MEDIA IS SYNTHETIC, AND THAT IS NOT A SHORTCUT - IT IS FORCED.
+ * The backend cannot serve playable media to ANY browser, for two measured
+ * reasons (see `support/media.ts` and e2e/README.md): every response carries
+ * `Cross-Origin-Resource-Policy: same-origin`, which blocks the <video>
+ * element's no-cors media request from a different origin; and the stream
+ * requires an `Authorization` header that an HTML media element cannot send.
+ * Neither is a hostname problem and neither is fixable from the test side.
+ * So the media request is answered in the browser with a local clip, which
+ * makes the app's playback CONTROL SURFACE testable and proves nothing
+ * whatsoever about the real streaming path - that stays device QA.
+ *
  * TWO ELIGIBILITY TERMS ARE INERT IN A BROWSER. The app's auto-clear
  * predicate also requires `!isPinchInProgress` and `!isAssistiveTechEnabled`
  * (`drama-feed-item.tsx`). Chromium can produce neither - react-native-web
@@ -55,11 +70,20 @@ import { expect, test } from '../support/fixtures';
  * the browser exercises a strictly weaker predicate than a device does. Both
  * terms remain device QA.
  */
+/**
+ * Replays the ONE session globalSetup established, instead of signing in per
+ * test. The backend rate limits `POST /auth/login` to 5 per 60s per IP, so
+ * nine per-test logins made everything from the sixth on fail with a 429 -
+ * a real control the suite respects rather than circumvents.
+ */
+test.use({ storageState: AUTH_STATE_FILE });
+
 test.describe('playback (authenticated, browser-truthful only)', () => {
   test.skip(!hasQaCredentials, MISSING_CREDENTIALS_REASON);
+  test.skip(!hasSyntheticClip(), MISSING_CLIP_REASON);
 
   test.beforeEach(async ({ page, request }) => {
-    await loginAsQaUser(page, QA_EMAIL, QA_PASSWORD);
+    await installSyntheticMediaStream(page);
     await gotoTabbedRoute(page, '/');
 
     const item = activeFeedItem(page);
@@ -122,7 +146,7 @@ test.describe('playback (authenticated, browser-truthful only)', () => {
       'Sembunyikan kontrol'
     );
 
-    await item.clearDisplaySurface.click();
+    await tapOpenVideo(page);
 
     await expect(item.clearDisplaySurface).toHaveAttribute('aria-label', 'Tampilkan kontrol');
 
@@ -144,7 +168,7 @@ test.describe('playback (authenticated, browser-truthful only)', () => {
     await expect(item.root.getByTestId('feed-item-bottom-overlay')).toHaveCSS('opacity', '0');
     await expect(item.titleOverlay).toHaveCSS('opacity', '0');
 
-    await item.clearDisplaySurface.click();
+    await tapOpenVideo(page);
 
     await expect(item.clearDisplaySurface).toHaveAttribute(
       'aria-label',
@@ -154,34 +178,45 @@ test.describe('playback (authenticated, browser-truthful only)', () => {
     await expect(item.titleOverlay).toHaveCSS('opacity', '1');
   });
 
-  test('the chrome auto-clears within a bounded window after the idle delay', async ({
+  test('the idle auto-clear is suppressed on Web by the assistive-tech safeguard', async ({
     page,
   }) => {
     const item = activeFeedItem(page);
 
-    // This is the one test that WANTS the idle timer, so it opts back into
-    // playing state that `beforeEach` deliberately left paused. The app's
-    // countdown only runs while `isPlaying` is confirmed.
     await item.playPause.click();
     await expect(item.playPause).toHaveAttribute('aria-label', 'Pause');
     await expect(item.overflowButton).toBeVisible();
 
     /**
-     * BOUNDED, NOT EXACT - and deliberately named that way.
+     * THE IDLE AUTO-CLEAR CANNOT RUN IN A BROWSER, and this test pins that
+     * rather than pretending otherwise.
      *
-     * The delay itself is the app's own constant (imported, not mirrored), and
-     * the assertion waits for the app to REACH the cleared state rather than
-     * sleeping and checking once, so there is no arbitrary sleep. But a
-     * `setTimeout` under a Metro dev server in a browser is not a device's
-     * timer: this establishes that the chrome auto-clears within a bounded
-     * window, not that it clears at 3000 ms. Exact idle timing stays device QA.
+     * The app gates the passive countdown on `!isAssistiveTechEnabled`,
+     * because hiding a control an assistive user is focused on is a
+     * WCAG-class trap. That flag comes from
+     * `AccessibilityInfo.isScreenReaderEnabled()`, and react-native-web's
+     * implementation is literally `resolve(true)` unconditionally
+     * (`react-native-web/dist/exports/AccessibilityInfo/index.js`) - the web
+     * platform cannot tell whether a screen reader is present, so it assumes
+     * one always is. The safeguard therefore holds permanently on Web and
+     * the timer never starts. Verified by measurement: the chrome was still
+     * up after 12s against a 3s delay, with the player confirmed playing.
+     *
+     * So the truthful Web assertion is the INVERSE of the device one: the
+     * chrome must still be there after the delay window has elapsed. THE
+     * IDLE AUTO-CLEAR ITSELF REMAINS DEVICE-ONLY QA.
+     *
+     * This is the suite's one real wait, and it is unavoidable: proving a
+     * timer did NOT fire requires letting its window pass. It is derived
+     * from the app's own constant, not a guessed number.
      */
+    await page.waitForTimeout(AUTO_CLEAR_DISPLAY_DELAY_MS * 2);
+
     await expect(item.clearDisplaySurface).toHaveAttribute(
       'aria-label',
-      'Tampilkan kontrol',
-      { timeout: AUTO_CLEAR_DISPLAY_DELAY_MS * 3 }
+      'Sembunyikan kontrol'
     );
-    await expect(page.getByTestId('feed-item-playback-settings')).toHaveCount(0);
+    await expect(item.overflowButton).toBeVisible();
   });
 
   test('a rail tap leaves the chrome up rather than hiding it', async ({ page }) => {
@@ -220,9 +255,21 @@ test.describe('playback (authenticated, browser-truthful only)', () => {
 
   test('every supported speed is offered and selectable', async ({ page }) => {
     const sheet = playbackSettingsSheet(page);
+    const item = activeFeedItem(page);
+
+    /**
+     * Needs the player RUNNING, not merely authorized. The app writes the
+     * rate through `if (!shouldPlay) return;` - by design, so activating a
+     * default-speed item issues no rate write at all - and `beforeEach`
+     * deliberately leaves the player paused. Resuming first is what makes
+     * the rate observable; without it the media element correctly stays at
+     * 1x and the assertion would be testing the wrong state.
+     */
+    await item.playPause.click();
+    await expect(item.playPause).toHaveAttribute('aria-label', 'Pause');
 
     await ensureChromeVisible(page);
-    await activeFeedItem(page).overflowButton.click();
+    await item.overflowButton.click();
     await expect(sheet.sheet).toBeVisible();
 
     // The three rates the app supports (src/constants/playback-speed.ts).
@@ -230,26 +277,51 @@ test.describe('playback (authenticated, browser-truthful only)', () => {
       await expect(sheet.speedOption(rate)).toBeVisible();
     }
 
-    // Default is 1x per item; selecting another rate moves the selection.
-    await expect(sheet.speedOption(1)).toHaveAttribute('aria-selected', 'true');
+    /**
+     * Selection is asserted through the PLAYER, not through `aria-selected`.
+     *
+     * The app marks the active rate with `accessibilityState={{ selected }}`,
+     * and react-native-web 0.21 does not map `accessibilityState` to the DOM
+     * at all - measured: the rendered button carries only `aria-label`,
+     * `role`, `tabindex`, `class` and `type`. Asserting `aria-selected`
+     * would be asserting something the platform never emits. (That gap is a
+     * real Web accessibility finding and is reported in e2e/README.md.)
+     *
+     * The rate the media element is actually running at is the product
+     * effect that matters anyway, and it is directly observable.
+     */
+    const playbackRate = () =>
+      page.evaluate(() => (document.querySelector('video') as HTMLVideoElement).playbackRate);
+
+    expect(await playbackRate()).toBe(1);
 
     await sheet.speedOption(1.5).click();
+    await expect.poll(playbackRate).toBe(1.5);
 
-    await expect(sheet.speedOption(1.5)).toHaveAttribute('aria-selected', 'true');
-    await expect(sheet.speedOption(1)).toHaveAttribute('aria-selected', 'false');
+    await sheet.speedOption(2).click();
+    await expect.poll(playbackRate).toBe(2);
   });
 
   test('Clear Display can also be toggled from the settings sheet', async ({ page }) => {
     const sheet = playbackSettingsSheet(page);
 
     await ensureChromeVisible(page);
+    const item = activeFeedItem(page);
+
     await activeFeedItem(page).overflowButton.click();
     await expect(sheet.clearDisplayRow).toBeVisible();
-    await expect(sheet.clearDisplayRow).toHaveAttribute('aria-checked', 'false');
 
+    /**
+     * Asserted by EFFECT, for the same reason as the speed options above:
+     * the row is a `role="switch"` whose checked state comes from
+     * `accessibilityState={{ checked }}`, which react-native-web 0.21 does
+     * not render - the DOM node carries no `aria-checked` at all. What the
+     * switch is FOR is observable directly, so that is what is asserted.
+     */
     await sheet.clearDisplayRow.click();
 
-    await expect(sheet.clearDisplayRow).toHaveAttribute('aria-checked', 'true');
+    await expect(item.clearDisplaySurface).toHaveAttribute('aria-label', 'Tampilkan kontrol');
+    await expect(page.getByTestId('feed-item-playback-settings')).toHaveCount(0);
   });
 
   test('the sheet closes on its scrim without pausing the player', async ({ page }) => {

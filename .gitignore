@@ -55,3 +55,5 @@ assets/thumbnails/
 /test-results/
 /blob-report/
 /playwright/.cache/
+# Cached QA browser session (real tokens) - never committed.
+/playwright/.auth/

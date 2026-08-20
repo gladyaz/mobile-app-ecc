@@ -101,6 +101,21 @@ export const QA_EMAIL = readEnv('E2E_QA_EMAIL', '');
 export const QA_PASSWORD = readEnv('E2E_QA_PASSWORD', '');
 export const hasQaCredentials = QA_EMAIL !== '' && QA_PASSWORD !== '';
 
+/**
+ * Where the single authenticated browser session is cached.
+ *
+ * `POST /auth/login` is rate limited to 5 per 60s per IP by the backend
+ * (`LOGIN_RATE_LIMIT`), which is a deliberate security control and not
+ * something a QA suite gets to relax. Signing in once per test would blow
+ * that budget on any spec with more than a handful of authenticated cases -
+ * measured: the 9 playback tests produced 9 logins and everything from the
+ * 6th on got a 429 and never reached a tab route.
+ *
+ * So the suite authenticates ONCE per run in globalSetup and replays the
+ * stored browser state. Gitignored: it holds real session tokens.
+ */
+export const AUTH_STATE_FILE = path.join(REPO_ROOT, 'playwright', '.auth', 'qa-session.json');
+
 export const MISSING_CREDENTIALS_REASON =
   'Needs a pre-existing synthetic QA account: set E2E_QA_EMAIL / E2E_QA_PASSWORD ' +
   '(process env or the gitignored .env). The suite never creates an account, because ' +

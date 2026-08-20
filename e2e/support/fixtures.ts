@@ -40,6 +40,29 @@ const BENIGN_CONSOLE_ERRORS: readonly RegExp[] = [
 ];
 
 /**
+ * Known-benign UNHANDLED PAGE ERRORS. One entry, and it is library noise the
+ * app is structurally unable to catch.
+ *
+ * `expo-video`'s WEB player calls `video.play()` at six sites in
+ * `build/VideoPlayer.web.js` and attaches no `.catch()` to any of them.
+ * `HTMLMediaElement.play()` returns a promise that REJECTS with `AbortError`
+ * whenever a `pause()` lands before it settles - the canonical media race
+ * documented at https://goo.gl/LdLk22. The app only ever calls expo-video's
+ * synchronous `player.play()`, so the underlying promise is not reachable
+ * from product code and no product change could handle it.
+ *
+ * It is reached here every time an authenticated run navigates away from the
+ * feed while a play() is still pending (Home -> Profile), which the app
+ * correctly responds to by pausing.
+ *
+ * Deliberately matched on the exact message: any other AbortError, and every
+ * other media error, still fails the run.
+ */
+const BENIGN_PAGE_ERRORS: readonly RegExp[] = [
+  /^AbortError: The play\(\) request was interrupted by a call to pause\(\)\./,
+];
+
+/**
  * Backend 4xx responses that are the DOCUMENTED behaviour of an
  * unauthenticated session rather than a defect:
  *
@@ -200,7 +223,13 @@ function createDiagnostics(page: Page): Diagnostics {
   const apiAllowances: RegExp[] = [];
 
   page.on('pageerror', (error) => {
-    pageErrors.push(`${error.name}: ${error.message}`);
+    const detail = `${error.name}: ${error.message}`;
+
+    if (matchesAny(detail, BENIGN_PAGE_ERRORS)) {
+      return;
+    }
+
+    pageErrors.push(detail);
   });
 
   page.on('console', (message) => {

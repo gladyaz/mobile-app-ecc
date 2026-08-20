@@ -98,6 +98,17 @@ Without them, `login.spec.ts`'s happy path and all of `playback.spec.ts` skip
 with a stated reason. Everything else still runs, including
 `playback-gate.spec.ts`, which asserts the signed-out gate itself.
 
+**The suite logs in exactly three times per full run, on purpose.** The
+backend rate limits `POST /auth/login` to **5 per 60s per IP**
+(`LOGIN_RATE_LIMIT`) — a real security control, not something QA gets to
+relax. Signing in per test blew that budget immediately: nine playback tests
+produced nine logins and everything from the sixth on got a 429 and never
+reached a tab route. So `globalSetup` authenticates once and saves the
+browser session to `playwright/.auth/qa-session.json` (gitignored — it holds
+real tokens), and `playback.spec.ts` replays it via `storageState`.
+`login.spec.ts` still signs in through the UI twice, because proving a human
+can sign in is its entire purpose.
+
 ## Configuration
 
 | Variable | Default | Purpose |
@@ -116,8 +127,14 @@ with a stated reason. Everything else still runs, including
 3. User-visible copy, for screens carrying neither.
 
 **No CSS class selectors.** react-native-web generates hashed atomic class
-names (`css-146c3p1`) that change with any style edit. **No arbitrary sleeps** —
-every wait is a Playwright web-first assertion.
+names (`css-146c3p1`) that change with any style edit.
+
+**No arbitrary sleeps, with exactly one documented exception.** Every wait is
+a Playwright web-first assertion except the hold window in
+`playback.spec.ts`'s "the idle auto-clear is suppressed on Web" test:
+proving a timer did *not* fire requires letting its window elapse. That wait
+is derived from the app's own `AUTO_CLEAR_DISPLAY_DELAY_MS`, not a guessed
+number.
 
 ## Timeouts
 
@@ -187,6 +204,79 @@ than encoding a wish, so neither of these shows up as a red run.
    deliberately does **not** assert the hint, rather than making a misleading
    diagnosis a passing requirement.
 
+3. **`accessibilityState` never reaches the DOM on react-native-web 0.21.**
+   Measured on two controls: the Playback Settings speed buttons carry
+   `accessibilityState={{ selected }}` and render with **no `aria-selected`**;
+   the Clear Display row is a `role="switch"` with
+   `accessibilityState={{ checked }}` and renders with **no `aria-checked`**.
+   A switch announced without its state is a real Web accessibility defect —
+   RNW expects the modern `aria-*` props here. The specs assert the *effect*
+   instead (the media element's `playbackRate`; the chrome actually
+   clearing), so they test the product rather than a missing attribute.
+
+4. **Post-login navigation does not reach Profile on Web.** `login.tsx` calls
+   `router.replace('/profile')`, but the app lands on `/` (Home) — confirmed
+   by trace, with the tab bar reporting Home selected, while
+   `POST /auth/login` returned 200 and every authenticated follow-up call
+   succeeded. The session is fine; only the destination is wrong.
+
+5. **A signed-in deep link or reload of `/profile` bounces to `/`.** Cold
+   `goto('/profile')` and `reload()` both land on Home **while
+   authenticated**. The same cold loads of `/profile`, `/saved` and
+   `/rewards` **while signed out** restore correctly, so this is specific to
+   the authenticated path. A signed-in user who bookmarks or refreshes
+   Profile loses their place. `login.spec.ts` asserts session persistence by
+   reopening the tab, which is what a person would do.
+
+Findings 4 and 5 are Web-only observations. Whether the native builds behave
+the same way is **unverified and remains device QA** — no product navigation
+was changed to make a test pass.
+
+## Why Web playback uses a synthetic media source
+
+The backend **cannot** serve playable media to any browser. Two independent
+blockers, both measured rather than inferred from an error string:
+
+1. **`Cross-Origin-Resource-Policy: same-origin`** on every backend response
+   (helmet defaults, a frozen decision in the backend's own `main.ts`). A
+   `<video>` element issues a **no-cors** media request, so Chromium refuses
+   it with `ERR_BLOCKED_BY_RESPONSE.NotSameOrigin`.
+   **This is not a hostname problem.** Probed directly from a page on
+   `http://localhost:8082`, both
+   `http://macbook-pro-gladyaz.local:3000/videos/…/stream` **and**
+   `http://localhost:3000/config/ads` are blocked identically — a different
+   port is a different origin. Repointing `PUBLIC_BASE_URL` at `localhost`
+   would change the hostname in the URL and nothing else.
+2. **`requiresAuthHeader: true`** on the playback authorization response,
+   while `expo-video`'s web player does `video.setAttribute('src', uri)` and
+   ignores `headers` entirely. An HTML media element cannot send an
+   `Authorization` header at all, so even with CORP relaxed the stream would
+   answer 401.
+
+Neither is fixable from the test side, and neither backend nor product source
+is in scope to change. So `e2e/support/media.ts` answers the media request
+**in the browser** with a local clip — the same class of synthetic QA
+behaviour the suite already uses for the login-failure path. No backend is
+contacted and nothing is mutated.
+
+**What that buys and what it does not.** With a playable source the app's
+playback *control surface* becomes testable in a browser: play/pause, clear
+display, the overflow sheet, speed selection (asserted through the media
+element's real `playbackRate`), and the fullscreen control's presence. It
+proves **nothing** about the real streaming path — that the backend's own
+media can be fetched and decoded by a browser is exactly what blockers 1 and
+2 say it cannot be, and it stays device QA.
+
+### `PUBLIC_BASE_URL` and physical-device QA
+
+The backend runs with `PUBLIC_BASE_URL=http://MacBook-Pro-Gladyaz.local:3000`,
+which is why browser-facing stream URLs carry that hostname. **That value is
+correct and must stay as it is**: a physical iPhone on the LAN can resolve the
+`.local` name and cannot resolve `localhost`. Changing it to
+`http://localhost:3000` would make device QA unreachable while — per the
+probe above — not fixing Web playback at all. Nothing about the backend
+configuration was changed by this work, and no backend restart is required.
+
 ## This suite is a browser, not a phone
 
 It emulates a mobile-sized **viewport**. It does not emulate device hardware,
@@ -221,5 +311,15 @@ and the following stay **physical-device QA**:
   `flushProgress` catch for a released native shared object, and the
   `PUT /series/:id/progress` write itself (which the read-only guard blocks
   here by design).
-* **Exact idle timing.** The auto-clear test asserts a bounded window, not
-  that the chrome clears at the configured millisecond.
+* **The idle auto-clear itself — the whole feature.** The app gates the
+  passive countdown on `!isAssistiveTechEnabled`, and react-native-web's
+  `AccessibilityInfo.isScreenReaderEnabled()` is literally
+  `resolve(true)` unconditionally — the web platform cannot tell whether a
+  screen reader is present, so it assumes one always is. The safeguard
+  therefore holds permanently in a browser and the timer never starts
+  (verified: chrome still up after 12s against a 3s delay, with the player
+  confirmed playing). The Web suite asserts the *inverse* — that the chrome
+  survives the delay window — and the auto-hide behaviour itself is
+  device-only.
+* **Real media streaming from the backend**, for the two reasons in "Why Web
+  playback uses a synthetic media source" above.

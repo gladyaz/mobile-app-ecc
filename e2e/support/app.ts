@@ -172,6 +172,25 @@ export async function expectActiveFeedItemToBe(page: Page, title: string): Promi
 }
 
 /**
+ * A point on the feed item that is OPEN VIDEO - i.e. not covered by chrome.
+ *
+ * The clear-display surface is full-bleed, but it is declared FIRST among
+ * the overlays precisely so every interactive control paints on top of it:
+ * at the viewport centre the 76x76 play/pause button owns the hit test
+ * (measured), so `.click()` with its default centre position never reaches
+ * the surface and Playwright times out on actionability. A real viewer taps
+ * the video somewhere other than a control; this is that somewhere - clear
+ * of the centre button, the title overlay (top-left), the kebab (top-right),
+ * the episode cluster (right) and the bottom action rail.
+ */
+const OPEN_VIDEO_POINT = { x: 60, y: 300 } as const;
+
+/** Taps the video itself, the way a viewer toggles clear display. */
+export async function tapOpenVideo(page: Page): Promise<void> {
+  await activeFeedItem(page).clearDisplaySurface.click({ position: OPEN_VIDEO_POINT });
+}
+
+/**
  * Restores the feed chrome if the idle timer has already hidden it.
  *
  * The app auto-clears the chrome after ~3s of confirmed playback, and an
@@ -185,7 +204,9 @@ export async function ensureChromeVisible(page: Page): Promise<void> {
   const surface = activeFeedItem(page).clearDisplaySurface;
 
   if ((await surface.getAttribute('aria-label')) === 'Tampilkan kontrol') {
-    await surface.click();
+    // With the chrome hidden the whole surface is open video, but the same
+    // offset is used for consistency with `tapOpenVideo`.
+    await surface.click({ position: OPEN_VIDEO_POINT });
   }
 
   await expect(activeFeedItem(page).overflowButton).toBeVisible();
@@ -198,6 +219,11 @@ export const playbackSettingsSheet = (page: Page) => ({
   fullscreenRow: page.getByTestId('playback-settings-fullscreen'),
   speedOption: (rate: number) => page.getByRole('button', { name: `Kecepatan ${rate}x` }),
 });
+
+/** The login screen's own title, used as its presence/absence signal. */
+export function loginScreenTitle(page: Page): Locator {
+  return page.getByText('Masuk', { exact: true });
+}
 
 /**
  * Drives the login form. Deliberately UI-level: the point of the login spec
@@ -215,17 +241,56 @@ export async function submitLoginForm(
 }
 
 /**
- * A logged-in page, reached the way a person reaches it. Returns once the
- * app has navigated to Profile and is showing the authenticated identity.
+ * A logged-in page, reached the way a person reaches it.
+ *
+ * WHAT "SIGNED IN" IS OBSERVED BY, and why it is not the email.
+ *
+ * `login.tsx` calls `router.replace('/profile')` on success, so an earlier
+ * version of this helper waited for the Profile screen's email text. On Expo
+ * Web that never appears: the app lands on `/` (Home) instead of `/profile`
+ * - confirmed by trace (`/login` -> `/`, tab bar reports Home selected)
+ * while `POST /auth/login` returned 200 and every authenticated follow-up
+ * call (`/users/me/entitlement`, `/users/me/interactions`,
+ * `/users/me/progress`) also returned 200. The session was fine; the oracle
+ * was looking at the wrong screen.
+ *
+ * So the durable post-login signal used here is simply that the app LEFT the
+ * login screen and is showing a root tab route. Identity assertions belong
+ * on Profile, which `expectSignedInOnProfile` navigates to explicitly - the
+ * way a person would.
  */
 export async function loginAsQaUser(
   page: Page,
   email: string,
   password: string
 ): Promise<void> {
-  await gotoStackRoute(page, '/login', page.getByText('Masuk', { exact: true }));
+  await gotoStackRoute(page, '/login', loginScreenTitle(page));
   await submitLoginForm(page, email, password);
-  await expect(page.getByText(email, { exact: true })).toBeVisible({
-    timeout: APP_BOOT_TIMEOUT_MS,
-  });
+
+  await expect(tab(page, 'home')).toBeVisible({ timeout: APP_BOOT_TIMEOUT_MS });
+  await expect(
+    loginScreenTitle(page),
+    'the app is still on the login screen, so sign-in did not complete'
+  ).toHaveCount(0);
+}
+
+/**
+ * The product's real "signed in" contract, asserted where the product
+ * actually renders it.
+ *
+ * `profile.tsx` renders the authenticated branch as: display name,
+ * `@username`, the raw email, a Logout control, and the account rows - with
+ * the `Guest User` block gone. All five are product-owned and stable; the
+ * Logout control and the absence of `Guest User` are the two that cannot be
+ * true of a signed-out session.
+ */
+export async function expectSignedInOnProfile(page: Page, email: string): Promise<void> {
+  await openTab(page, 'profile');
+
+  await expect(page.getByRole('button', { name: 'Logout' })).toBeVisible();
+  await expect(page.getByText('Guest User')).toHaveCount(0);
+  await expect(page.getByRole('button', { name: 'Login' })).toHaveCount(0);
+  // Profile does render the raw email (`profile.tsx`), so this is a valid
+  // identity check - it was only ever wrong to expect it on Home.
+  await expect(page.getByText(email, { exact: true })).toBeVisible();
 }

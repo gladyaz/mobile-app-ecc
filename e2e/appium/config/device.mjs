@@ -138,3 +138,53 @@ export function getPackageLastUpdateTime(serial, pkg) {
   const match = out.match(/lastUpdateTime=(.+)/);
   return match ? match[1].trim() : null;
 }
+
+/**
+ * The name Expo's `--device` flag expects for a given adb serial.
+ *
+ * These are two DIFFERENT identities and conflating them is what broke the
+ * first installer. Expo's resolveDeviceAsync() calls
+ * AndroidDeviceManager.resolveFromNameAsync(value), which does an exact match
+ * on `device.name` - and for an authorised physical device Expo builds that
+ * name from the `model:` field of `adb devices -l`, NOT from the serial
+ * (see @expo/cli build/src/start/platforms/android/adb.js). Passing the adb
+ * serial therefore always fails with "Could not find device with name: ...".
+ *
+ * adb serial   DYRC4DQOS84TIJ5T   <- adb -s, Appium appium:udid
+ * Expo name    25078RA3EY         <- expo run:android --device
+ *
+ * The name is derived here rather than hardcoded, so swapping phones needs no
+ * edit. Two devices of the same model are rejected: Expo would silently take
+ * the first match and could install to the wrong handset.
+ */
+export function resolveExpoDeviceName(serial) {
+  const parsed = adb(['devices', '-l'])
+    .split('\n')
+    .slice(1)
+    .map((line) => line.trim())
+    .filter(Boolean)
+    .map((line) => {
+      const props = line.split(/\s+/).filter(Boolean);
+      const [pid, state] = props;
+      const model = props.find((p) => p.startsWith('model:'));
+      // Mirrors Expo: authorised devices are named by model, others by serial.
+      const name = state === 'device' && model ? model.slice('model:'.length) : `Device ${pid}`;
+      return { pid, state, name };
+    });
+
+  const target = parsed.find((d) => d.pid === serial);
+  if (!target) {
+    throw new Error(`adb serial ${serial} is not attached. Saw: ${parsed.map((d) => d.pid).join(', ') || '(none)'}`);
+  }
+
+  const clashes = parsed.filter((d) => d.name === target.name);
+  if (clashes.length > 1) {
+    throw new Error(
+      `Ambiguous Expo device name "${target.name}" - ${clashes.length} attached devices share it ` +
+        `(${clashes.map((d) => d.pid).join(', ')}). Expo matches by name and would pick one ` +
+        'arbitrarily. Unplug the others and re-run.'
+    );
+  }
+
+  return target.name;
+}

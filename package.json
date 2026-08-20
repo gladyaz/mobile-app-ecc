@@ -61,7 +61,8 @@
     "qa:appium:doctor": "bash e2e/appium/scripts/doctor.sh",
     "qa:appium:install-app": "bash e2e/appium/scripts/install-app.sh",
     "qa:appium:server": "bash e2e/appium/scripts/appium-server.sh",
-    "qa:appium:smoke": "bash e2e/appium/scripts/smoke.sh"
+    "qa:appium:smoke": "bash e2e/appium/scripts/smoke.sh",
+    "qa:appium:bundler": "bash e2e/appium/scripts/bundler.sh"
   },
   "private": true,
   "jest": {

@@ -5,7 +5,8 @@
 // over the top and looks identical to adb. Without this check a green smoke
 // could be reporting on code that is not the code under test.
 import { execFileSync } from 'node:child_process';
-import { existsSync, readFileSync, writeFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { existsSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 
 import { REPO_ROOT, getPackageLastUpdateTime } from './device.mjs';
@@ -24,7 +25,18 @@ export function currentCheckout() {
   };
 }
 
-export function writeBuildStamp({ serial, appPackage, installedAt }) {
+/** sha256 + mtime of the APK actually installed, so the stamp names a specific binary. */
+export function describeApk(apkPath) {
+  if (!apkPath || !existsSync(apkPath)) return null;
+  return {
+    path: apkPath,
+    sha256: createHash('sha256').update(readFileSync(apkPath)).digest('hex'),
+    bytes: statSync(apkPath).size,
+    builtAt: statSync(apkPath).mtime.toISOString(),
+  };
+}
+
+export function writeBuildStamp({ serial, appPackage, installedAt, apkPath, buildMode }) {
   writeFileSync(
     STAMP,
     JSON.stringify(
@@ -33,6 +45,11 @@ export function writeBuildStamp({ serial, appPackage, installedAt }) {
         serial,
         appPackage,
         installedAt,
+        // 'rebuilt' = gradle ran for this install; 'reused' = an existing APK
+        // was installed because no build input was newer than it. Recorded so
+        // the stamp never implies a build that did not happen.
+        buildMode: buildMode ?? 'unknown',
+        apk: describeApk(apkPath),
         deviceLastUpdateTime: getPackageLastUpdateTime(serial, appPackage),
       },
       null,

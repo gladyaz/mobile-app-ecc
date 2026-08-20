@@ -18,7 +18,11 @@ import { LOGIN_CONTROLS, locateControl } from '../config/selectors.mjs';
 const ARTIFACTS = join(REPO_ROOT, 'e2e', 'appium', 'artifacts');
 const ATTRIBUTES = ['resource-id', 'content-desc', 'class', 'text', 'password'];
 const FOREGROUND_SETTLE_MS = 2500;
-const DEEP_LINK_SETTLE_MS = 2000;
+// A debug build fetches its JS from Metro on every cold start, so the first
+// render is far slower than a bundled release build. Deep-linking before the
+// router has mounted silently drops the intent and the app just sits on Home.
+const APP_RENDER_TIMEOUT_MS = 90_000;
+const LOGIN_SCREEN_TIMEOUT_MS = 20_000;
 
 await runSmoke('SMOKE 1', async () => {
   const { device, appPackage, appActivity } = resolveTargets();
@@ -48,16 +52,26 @@ await runSmoke('SMOKE 1', async () => {
     console.log('[1/6] app launched                 OK');
     console.log('[2/6] no immediate native crash    OK');
 
+    // Wait for React to actually mount before navigating. `getCurrentPackage`
+    // only proves the process is foregrounded; the surface can still be blank.
+    const anyText = await driver.$('android=new UiSelector().className("android.widget.TextView")');
+    await anyText.waitForExist({ timeout: APP_RENDER_TIMEOUT_MS });
+
     // 3. Reach login by deep link rather than by tapping through the UI - no
     //    coordinates, and independent of the home screen's layout.
+    //
+    // THREE slashes. In `scheme://login` the URI parser reads "login" as the
+    // authority and leaves an empty path, so expo-router matches nothing and
+    // the app stays on the tab it was already showing - a silent no-op that
+    // looks exactly like a missing login screen. `scheme:///login` leaves the
+    // authority empty and gives the router the "/login" path it expects.
     await driver.execute('mobile: deepLink', {
-      url: `${readAppScheme()}://login`,
+      url: `${readAppScheme()}:///login`,
       package: appPackage,
     });
-    await driver.pause(DEEP_LINK_SETTLE_MS);
 
     const anyInput = await driver.$('android=new UiSelector().className("android.widget.EditText")');
-    await anyInput.waitForExist({ timeout: 10_000 });
+    await anyInput.waitForExist({ timeout: LOGIN_SCREEN_TIMEOUT_MS });
     console.log('[3/6] login screen reached         OK');
 
     // 4-6. Locate the three controls, recording the tier each resolved at.

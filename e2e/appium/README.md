@@ -40,7 +40,8 @@ npm run qa:appium:doctor        # expect: 0 required fixes
 npm run qa:appium:devices       # serial / model / Android version
 npm run qa:appium:backend       # proves the PHONE reaches the backend
 npm run qa:appium:install-app   # builds + installs from THIS worktree
-npm run qa:appium:server        # leave running in its own terminal
+npm run qa:appium:bundler       # Metro - REQUIRED, leave running
+npm run qa:appium:server        # Appium - leave running in its own terminal
 npm run qa:appium:smoke         # smoke 0 then smoke 1
 ```
 
@@ -64,6 +65,35 @@ EXPO_PUBLIC_INCLUDE_QA_FIXTURES=false
 
 `EXPO_PUBLIC_DEMO_MODE=true` is refused: it strips the ads module and swaps in
 offline demo auth, so it is not the app we want to smoke.
+
+## Metro is required, and it carries the env contract
+
+The debug APK contains no bundled JS (verified: no `index.android.bundle` in
+the archive), so the app fetches its bundle from Metro at every cold start.
+Without `qa:appium:bundler` running, the app installs and launches but renders
+a blank surface - and a smoke would report "login screen not reached" for what
+is really a missing bundler.
+
+That also moves where the QA env contract has to be applied. `EXPO_PUBLIC_*`
+values are inlined by **Metro when it builds the bundle**, not baked into the
+APK. Starting Metro without them produced an app that rendered
+`EXPO_PUBLIC_API_BASE_URL is not set.` - i.e. a "passing" smoke against an app
+with no backend at all. `config/qa-build-env.sh` is therefore shared by the
+installer and the bundler so both apply the identical contract.
+
+`bundler.sh` sets `adb reverse` for Metro's port only. The backend stays on the
+LAN on purpose - tunnelling it over USB would hide exactly the failures
+`verify-backend.sh` exists to catch.
+
+## Deep linking to a route
+
+Use **three** slashes: `mobileappecc:///login`.
+
+In `mobileappecc://login` the URI parser reads `login` as the *authority* and
+leaves the path empty, so expo-router matches nothing and the app silently
+stays on whatever tab it was showing. That failure is indistinguishable from a
+missing login screen, and it cost a full debugging cycle. `scheme:///login`
+leaves the authority empty and hands the router the `/login` path it expects.
 
 ## Build provenance
 
@@ -105,13 +135,23 @@ identical to the login form (same `styles.input`, same `secureTextEntry`, same
 `Pressable` + `primaryButton`) yet has `current-password-input`,
 `new-password-input`, and `change-password-submit`.
 
-Consequences today:
+Measured on device (Xiaomi 25078RA3EY, Android 15) - every one of the three
+controls reports `resource-id: null` and an empty `content-desc`:
 
-| Control | Best available locator | Stability |
-|---|---|---|
-| Email input | `className("android.widget.EditText").instance(0)` | **Fragile** — positional; breaks if a field is added or reordered |
-| Password input | `className("android.widget.EditText").instance(1)` | **Fragile** — positional |
-| Sign In button | `textMatches("(?i)(login\|log in\|登录)")` | **Fragile** — locale dependent; the app ships id/en/zh |
+| Control | Locator actually used | `text` | Stability |
+|---|---|---|---|
+| Email input | `className("android.widget.EditText").instance(0)` | `nama@email.com` | **Fragile** - positional; breaks if a field is added or reordered |
+| Password input | `className("android.widget.EditText").instance(1)` | `••••••••` | **Fragile** - positional |
+| Sign In button | `textMatches("(?i)(login\|log in\|登录)")` | `Login` | **Fragile** - locale dependent; the app ships id/en/zh |
+
+Smoke 1 therefore reports `PASS (DEGRADED)` and names all three, rather than
+going quietly green.
+
+One partial mitigation is available without touching product source: the
+password field reports `password="true"`, so
+`className("android.widget.EditText").password(true)` is attribute-based
+rather than positional. It is not wired in here because it still is not a
+stable identity - it only distinguishes the two inputs from each other.
 
 The recommended fix is three attributes, matching the existing convention:
 

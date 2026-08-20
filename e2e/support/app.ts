@@ -1,0 +1,231 @@
+import { expect, type Locator, type Page } from '@playwright/test';
+
+import { APP_BOOT_TIMEOUT_MS } from './env';
+
+/**
+ * Locators and navigation for the Expo Web app under test.
+ *
+ * SELECTOR POLICY, in preference order:
+ *   1. `testID` (react-native-web emits it as `data-testid`) - the app already
+ *      carries a semantic set of these on Rewards, Discover posters, the
+ *      Playback Settings sheet and the feed item's chrome.
+ *   2. Accessible role + name (`accessibilityRole` -> `role`,
+ *      `accessibilityLabel` -> `aria-label`).
+ *   3. User-visible copy, for screens that carry neither.
+ *
+ * No CSS class selectors: react-native-web generates hashed atomic class
+ * names (`css-146c3p1`) that change whenever a style changes, so anything
+ * built on them is guaranteed to rot.
+ */
+
+export const TAB_LABELS = {
+  home: 'Home',
+  discover: 'Discover',
+  saved: 'Saved',
+  rewards: 'Rewards',
+  profile: 'Profile',
+} as const;
+
+/**
+ * The route each root tab owns. Needed because Discover renders its OWN
+ * in-screen tab strip whose first tab is also called "Home" - so once
+ * Discover is on screen, `getByRole('tab', { name: 'Home' })` is genuinely
+ * ambiguous. The root tab bar renders each tab as a router link, so pairing
+ * the accessible name with the route it navigates to identifies it without
+ * reaching for a position or a class.
+ */
+const TAB_ROUTES = {
+  home: '/',
+  discover: '/discover',
+  saved: '/saved',
+  rewards: '/rewards',
+  profile: '/profile',
+} as const;
+
+export type TabName = keyof typeof TAB_LABELS;
+
+/** The Expo/Metro failure screens this suite must never see. */
+const BUILD_ERROR_SCREEN_PATTERN =
+  /Failed to compile|Unable to resolve module|Importing native-only module|Metro has encountered an error|Cannot find module|Something went wrong/i;
+
+/** A tab in the ROOT tab bar (never Discover's in-screen tab strip). */
+export function tab(page: Page, name: TabName): Locator {
+  return page
+    .getByRole('tab', { name: TAB_LABELS[name] })
+    .and(page.locator(`a[href="${TAB_ROUTES[name]}"]`));
+}
+
+/** A tab in Discover's own in-screen strip (Home / New / Rankings). */
+export function discoverTab(page: Page, label: 'Home' | 'New' | 'Rankings'): Locator {
+  return page.getByRole('tab', { name: label, exact: true }).and(page.locator('div[role="tab"]'));
+}
+
+/**
+ * The one instance of `text` that is actually on screen.
+ *
+ * expo-router keeps the previous screen mounted after a push, so a title that
+ * appears on both the list and the detail screen resolves to two nodes - one
+ * of them hidden. Filtering by visibility asserts what the viewer can see
+ * instead of trusting DOM order.
+ */
+export function visibleText(page: Page, text: string): Locator {
+  return page.getByText(text, { exact: true }).filter({ visible: true });
+}
+
+/**
+ * Navigates and waits for the app to have actually booted.
+ *
+ * The root layout renders `null` until fonts and persisted state have both
+ * resolved, so "the HTML arrived" is not "the app is up". The tab bar is the
+ * first thing every tabbed route paints once hydration completes.
+ *
+ * `APP_BOOT_TIMEOUT_MS` is applied HERE and nowhere else - the suite leaves
+ * Playwright's global test/expect timeouts at their defaults so a genuine
+ * slowdown still shows up as a failure.
+ */
+export async function gotoTabbedRoute(page: Page, path: string): Promise<void> {
+  await page.goto(path, { waitUntil: 'domcontentloaded' });
+  await expect(tab(page, 'home')).toBeVisible({ timeout: APP_BOOT_TIMEOUT_MS });
+}
+
+/** Same, for the routes outside the tab navigator (login, series detail). */
+export async function gotoStackRoute(page: Page, path: string, anchor: Locator): Promise<void> {
+  await page.goto(path, { waitUntil: 'domcontentloaded' });
+  await expect(anchor).toBeVisible({ timeout: APP_BOOT_TIMEOUT_MS });
+}
+
+export async function openTab(page: Page, name: TabName): Promise<void> {
+  await tab(page, name).click();
+}
+
+/**
+ * Asserts the page is the real app and not an Expo/Metro error screen.
+ *
+ * Written as a positive assertion plus a negative one on purpose: "no error
+ * text" alone would also pass on a blank page, which is exactly the failure
+ * mode a native-module import error produces on Web.
+ */
+export async function expectNoBuildErrorScreen(page: Page): Promise<void> {
+  const bodyText = await page.locator('body').innerText();
+
+  expect(bodyText, 'Expo/Metro build or runtime error screen is showing').not.toMatch(
+    BUILD_ERROR_SCREEN_PATTERN
+  );
+}
+
+/**
+ * The feed item at the top of the list - which is the one Home makes active
+ * on load.
+ *
+ * WHY THIS IS NOT JUST `.first()` ON EACH CONTROL. Home's FlatList renders a
+ * window of items and every one of them carries the SAME per-item testIDs
+ * (`feed-item-play-pause`, `feed-item-playback-settings`, ...). A bare
+ * `.first()` per control therefore means "the first item that happens to
+ * render THAT control", and different controls can resolve to DIFFERENT
+ * items: an item in its error state drops its overflow button, its episode
+ * cluster and its action rail, so `.first()` on the overflow button silently
+ * lands on item 2 while `.first()` on play/pause stays on item 1.
+ *
+ * `feed-item-title-overlay` is the one child every item renders in every
+ * state (error, clear display, playing), and it is a direct child of the
+ * item's root view - so its parent IS that item's container. Anchoring once
+ * there and scoping every control beneath it pins them all to the SAME item.
+ *
+ * TWO COUPLINGS THIS ACCEPTS, both deliberate and both guarded:
+ *   1. "first in the DOM is the active item" is true only because every
+ *      caller lands on `/` with no `?videoId=`, where Home resolves the
+ *      active item to `videos[0]`. Arriving at `/?videoId=<id>` (the Series
+ *      Detail path) makes a DIFFERENT item active, and this helper would
+ *      then silently address the wrong one - so use
+ *      `expectActiveFeedItemToBe()` to pin it wherever the identity matters.
+ *   2. `xpath=..` assumes the title overlay is a direct child of the item
+ *      root. Wrapping it in another view would silently re-point every
+ *      control below.
+ *
+ * A per-item `testID={`feed-item-${video.id}`}` on `DramaFeedItem`'s root
+ * would remove both couplings. It is reported as a recommendation rather
+ * than applied, to keep this suite test-only.
+ */
+export function activeFeedItem(page: Page) {
+  const root = page.getByTestId('feed-item-title-overlay').first().locator('xpath=..');
+
+  return {
+    root,
+    playPause: root.getByTestId('feed-item-play-pause'),
+    titleOverlay: root.getByTestId('feed-item-title-overlay'),
+    clearDisplaySurface: root.getByTestId('feed-item-clear-display-surface'),
+    overflowButton: root.getByTestId('feed-item-playback-settings'),
+    actionsRail: root.getByTestId('feed-item-actions-rail'),
+    progressTrack: root.getByTestId('feed-item-progress-track'),
+  };
+}
+
+/**
+ * Pins the assumption `activeFeedItem()` rests on. Cheap, and it turns a
+ * silent wrong-item assertion into a named failure.
+ */
+export async function expectActiveFeedItemToBe(page: Page, title: string): Promise<void> {
+  await expect(
+    activeFeedItem(page).titleOverlay,
+    'the top feed item is not the one this test expected to be active'
+  ).toContainText(title);
+}
+
+/**
+ * Restores the feed chrome if the idle timer has already hidden it.
+ *
+ * The app auto-clears the chrome after ~3s of confirmed playback, and an
+ * AUTO clear only un-clears when the ACTIVE VIDEO CHANGES - which never
+ * happens inside a single feed test. Any test that reaches for a control
+ * more than a few seconds after playback starts would otherwise find it
+ * unmounted and burn its whole timeout. Tests that care about the timer
+ * itself opt back into playing state explicitly.
+ */
+export async function ensureChromeVisible(page: Page): Promise<void> {
+  const surface = activeFeedItem(page).clearDisplaySurface;
+
+  if ((await surface.getAttribute('aria-label')) === 'Tampilkan kontrol') {
+    await surface.click();
+  }
+
+  await expect(activeFeedItem(page).overflowButton).toBeVisible();
+}
+
+export const playbackSettingsSheet = (page: Page) => ({
+  sheet: page.getByTestId('playback-settings-sheet'),
+  scrim: page.getByTestId('playback-settings-scrim'),
+  clearDisplayRow: page.getByTestId('playback-settings-clear-display-row'),
+  fullscreenRow: page.getByTestId('playback-settings-fullscreen'),
+  speedOption: (rate: number) => page.getByRole('button', { name: `Kecepatan ${rate}x` }),
+});
+
+/**
+ * Drives the login form. Deliberately UI-level: the point of the login spec
+ * is that a human can sign in on Web, so it must not shortcut through the
+ * store or seed a token into storage.
+ */
+export async function submitLoginForm(
+  page: Page,
+  email: string,
+  password: string
+): Promise<void> {
+  await page.locator('input[type="email"]').fill(email);
+  await page.locator('input[type="password"]').fill(password);
+  await page.getByRole('button', { name: 'Login', exact: true }).click();
+}
+
+/**
+ * A logged-in page, reached the way a person reaches it. Returns once the
+ * app has navigated to Profile and is showing the authenticated identity.
+ */
+export async function loginAsQaUser(
+  page: Page,
+  email: string,
+  password: string
+): Promise<void> {
+  await gotoStackRoute(page, '/login', page.getByText('Masuk', { exact: true }));
+  await submitLoginForm(page, email, password);
+  await expect(page.getByText(email, { exact: true })).toBeVisible({
+    timeout: APP_BOOT_TIMEOUT_MS,
+  });
+}

@@ -36,8 +36,10 @@
     "zustand": "^5.0.14"
   },
   "devDependencies": {
+    "@playwright/test": "^1.62.1",
     "@testing-library/react-native": "^14.0.1",
     "@types/jest": "^30.0.0",
+    "@types/node": "^26.2.0",
     "@types/react": "~19.2.2",
     "eslint": "^9.0.0",
     "eslint-config-expo": "~57.0.0",
@@ -52,12 +54,21 @@
     "web": "expo start --web",
     "lint": "expo lint",
     "test": "jest",
+    "e2e": "playwright test",
+    "e2e:ui": "playwright test --ui",
+    "e2e:report": "playwright show-report",
+    "typecheck:e2e": "tsc --noEmit -p e2e/tsconfig.json",
     "typecheck": "tsc --noEmit",
     "typecheck:fresh-checkout": "bash ./scripts/check-fresh-checkout-typecheck.sh"
   },
   "private": true,
   "jest": {
     "preset": "jest-expo",
+    "//testPathIgnorePatterns": "The Playwright Web QA suite lives in e2e/ and uses the *.spec.ts naming Jest also claims by default. Jest must not try to run it: those specs need a browser and a running app, not jsdom.",
+    "testPathIgnorePatterns": [
+      "<rootDir>/node_modules/",
+      "<rootDir>/e2e/"
+    ],
     "clearMocks": true,
     "setupFiles": [
       "./jest.setup.js"

@@ -19,5 +19,12 @@
     "**/*.tsx",
     ".expo/types/**/*.ts",
     "expo-env.d.ts"
+  ],
+  "//exclude": "The Playwright Web QA suite is Node-side code, not app code: it needs node globals and Playwright's types, while this project deliberately pins types to [\"jest\"]. It is typechecked on its own via e2e/tsconfig.json.",
+  "exclude": [
+    "e2e",
+    "playwright.config.ts",
+    "playwright-report",
+    "test-results"
   ]
 }

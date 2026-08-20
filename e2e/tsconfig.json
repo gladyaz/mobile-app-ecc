@@ -1,0 +1,26 @@
+{
+  "//": "Typecheck config for the Playwright Web QA suite. Standalone rather than extending the app's tsconfig: this is Node-side test code that needs node globals and @playwright/test's types, while the app deliberately pins `types` to [\"jest\"]. Run with: npx tsc --noEmit -p e2e/tsconfig.json",
+  "compilerOptions": {
+    "target": "ES2022",
+    "lib": [
+      "ES2022",
+      "DOM"
+    ],
+    "module": "ESNext",
+    "moduleResolution": "bundler",
+    "types": [
+      "node"
+    ],
+    "strict": true,
+    "noEmit": true,
+    "skipLibCheck": true,
+    "esModuleInterop": true,
+    "resolveJsonModule": true,
+    "forceConsistentCasingInFileNames": true
+  },
+  "include": [
+    "**/*.ts",
+    "../playwright.config.ts",
+    "../src/constants/clear-display.ts"
+  ]
+}

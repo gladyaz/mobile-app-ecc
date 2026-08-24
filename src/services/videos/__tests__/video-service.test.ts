@@ -335,6 +335,20 @@ describe('resolvePlaybackSource', () => {
     });
   });
 
+  it('kind: "mp4" with requiresAuthHeader true but NO access token (guest): omits the header rather than sending "Bearer undefined"', () => {
+    // Arrange
+    const auth = buildMp4({ requiresAuthHeader: true });
+
+    // Act
+    const source = resolvePlaybackSource(auth, undefined, true);
+
+    // Assert
+    expect(source).toEqual({
+      uri: auth.playbackUrl,
+      headers: undefined,
+    });
+  });
+
   it('kind: "mp4" with requiresAuthHeader false: no headers, exactly as the presigned-R2 path has always behaved', () => {
     const auth = buildMp4({ requiresAuthHeader: false });
 

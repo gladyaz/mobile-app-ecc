@@ -249,9 +249,13 @@ function parsePlaybackAuthorization(value: unknown): PlaybackAuthorization {
  *   path-embedded in the manifest URL, so attaching an Authorization header
  *   would break it the same way one breaks a presigned R2 MP4 URL (see
  *   `types/playback.ts`).
- * - `kind: 'mp4'`: byte-identical to the pre-Slice-11R behavior - the
- *   backend's `playbackUrl`, with an `Authorization: Bearer <token>` header
- *   attached only when `requiresAuthHeader` is true.
+ * - `kind: 'mp4'`: the backend's `playbackUrl`, with an `Authorization:
+ *   Bearer <token>` header attached only when `requiresAuthHeader` is true
+ *   AND a token is actually held. A guest (no token) omits the header - an
+ *   anonymous request is the valid form the backend's OptionalJwtAuthGuard
+ *   accepts, whereas the literal "Bearer undefined" is a malformed
+ *   credential. (This is the one deliberate divergence from the pre-Slice-11R
+ *   behavior, which interpolated the missing token.)
  * - `kind: 'hls'` and HLS preference disabled (the prefer-MP4 rollback
  *   flag): returns `null`. There is no MP4 URL embedded inside an HLS
  *   response to fall back to, so this resolves to the existing "video
@@ -276,7 +280,14 @@ export function resolvePlaybackSource(
 
   return {
     uri: auth.playbackUrl,
-    headers: auth.requiresAuthHeader ? { Authorization: `Bearer ${accessToken}` } : undefined,
+    // Only build the header when there is actually a token to send: a guest
+    // has none, and "Bearer undefined" is a malformed credential (an anonymous
+    // request is the valid form the backend's OptionalJwtAuthGuard expects) -
+    // and a bundled-asset URI has nothing to authorize at all.
+    headers:
+      auth.requiresAuthHeader && accessToken
+        ? { Authorization: `Bearer ${accessToken}` }
+        : undefined,
   };
 }
 
@@ -285,7 +296,8 @@ export function resolvePlaybackSource(
  * /videos/:id/playback` - see the control workspace `DECISIONS.md`, "Slice
  * 11M approved; playback contract decided (Option A, dedicated endpoint)",
  * 2026-08-08). Callers must attach `Authorization: Bearer <accessToken>` to
- * the returned `playbackUrl` ONLY when `requiresAuthHeader` is true - a
+ * the returned `playbackUrl` ONLY when `requiresAuthHeader` is true AND they
+ * hold a token (a guest attaches nothing - see `resolvePlaybackSource`) - a
  * presigned R2 GET URL rejects a request that also carries an Authorization
  * header, and (work unit "ANONYMOUS FREE-EPISODE PLAYBACK") a FREE
  * local-backed row now reports `requiresAuthHeader: false` precisely so a

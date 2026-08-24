@@ -367,6 +367,37 @@ describe('Rewards tab - the balance is the server’s', () => {
   });
 });
 
+type RenderedRoute = Awaited<ReturnType<typeof render>>;
+
+/**
+ * Presses a mutation CTA and waits for the work it starts to FINISH.
+ *
+ * A press on check-in or redeem opens a chain that outlives the one thing
+ * most of these cases assert: the receipt is adopted, a notice is set, the
+ * entitlement store is re-read, the snapshot is re-read, the ledger head is
+ * re-read, and only then is the pending state released. Asserting the first
+ * link and returning leaves the rest of that chain to land after the test
+ * body has ended - outside any `act`, which is what React was reporting.
+ *
+ * The CTA's own `busy` state is the observable end of the chain (`RewardCta`
+ * sets `accessibilityState.busy` from `isPending`), so waiting on it
+ * synchronises the test with the work rather than silencing the warning. It
+ * is also a real assertion: a pending state that never cleared would fail
+ * here instead of stranding a spinner in front of a user.
+ */
+async function pressAndSettle(
+  screen: Pick<RenderedRoute, 'findByTestId'>,
+  testID: string
+): Promise<void> {
+  fireEvent.press(await screen.findByTestId(testID));
+
+  await waitFor(async () => {
+    const cta = await screen.findByTestId(testID);
+
+    expect(cta.props.accessibilityState?.busy).toBe(false);
+  });
+}
+
 // ===========================================================================
 // D, E, F - check-in
 // ===========================================================================
@@ -375,7 +406,7 @@ describe('Rewards tab - daily check-in', () => {
   it('calls the backend when the check-in CTA is pressed', async () => {
     const { findByTestId } = await render(<RewardsRoute />);
 
-    fireEvent.press(await findByTestId('rewards-check-in'));
+    await pressAndSettle({ findByTestId }, 'rewards-check-in');
 
     await waitFor(() => expect(mockCheckIn).toHaveBeenCalledTimes(1));
   });
@@ -383,7 +414,7 @@ describe('Rewards tab - daily check-in', () => {
   it('supplies NO amount, date or key - the call takes no arguments', async () => {
     const { findByTestId } = await render(<RewardsRoute />);
 
-    fireEvent.press(await findByTestId('rewards-check-in'));
+    await pressAndSettle({ findByTestId }, 'rewards-check-in');
 
     await waitFor(() => expect(mockCheckIn).toHaveBeenCalled());
     // Everything about the payout is the server's decision. There is nothing
@@ -399,7 +430,7 @@ describe('Rewards tab - daily check-in', () => {
     const { findByTestId } = await render(<RewardsRoute />);
 
     await findByTestId('rewards-balance-value');
-    fireEvent.press(await findByTestId('rewards-check-in'));
+    await pressAndSettle({ findByTestId }, 'rewards-check-in');
 
     await waitFor(async () =>
       expect((await findByTestId('rewards-balance-value')).props.children).toBe(
@@ -422,7 +453,7 @@ describe('Rewards tab - daily check-in', () => {
     const { findByTestId } = await render(<RewardsRoute />);
 
     await findByTestId('rewards-balance-value');
-    fireEvent.press(await findByTestId('rewards-check-in'));
+    await pressAndSettle({ findByTestId }, 'rewards-check-in');
 
     await waitFor(async () =>
       expect((await findByTestId('rewards-balance-value')).props.children).toBe(formatId(999))
@@ -444,7 +475,7 @@ describe('Rewards tab - daily check-in', () => {
 
     await findByTestId('rewards-balance-value');
 
-    fireEvent.press(await findByTestId('rewards-check-in'));
+    await pressAndSettle({ findByTestId }, 'rewards-check-in');
     await waitFor(() => expect(mockCheckIn).toHaveBeenCalledTimes(1));
     await waitFor(async () =>
       expect((await findByTestId('rewards-balance-value')).props.children).toBe(
@@ -452,7 +483,7 @@ describe('Rewards tab - daily check-in', () => {
       )
     );
 
-    fireEvent.press(await findByTestId('rewards-check-in'));
+    await pressAndSettle({ findByTestId }, 'rewards-check-in');
     await waitFor(() => expect(mockCheckIn).toHaveBeenCalledTimes(2));
 
     // Still the first response's balance - the replay moved nothing, and the
@@ -471,7 +502,7 @@ describe('Rewards tab - daily check-in', () => {
 
     const { findByTestId, findByText } = await render(<RewardsRoute />);
 
-    fireEvent.press(await findByTestId('rewards-check-in'));
+    await pressAndSettle({ findByTestId }, 'rewards-check-in');
 
     // A repeat is a successful no-op, not an error to render as a failure.
     expect(await findByText(idCopy['rewards.checkInAlready'])).toBeTruthy();
@@ -483,7 +514,7 @@ describe('Rewards tab - daily check-in', () => {
     const { findByTestId, findByText } = await render(<RewardsRoute />);
 
     await findByTestId('rewards-balance-value');
-    fireEvent.press(await findByTestId('rewards-check-in'));
+    await pressAndSettle({ findByTestId }, 'rewards-check-in');
 
     expect(await findByText(idCopy['rewards.errorNetwork'])).toBeTruthy();
     expect((await findByTestId('rewards-balance-value')).props.children).toBe(
@@ -505,8 +536,6 @@ describe('Rewards tab - daily check-in', () => {
  * same `GET /rewards/ledger` page - which is why these assertions are
  * otherwise untouched.
  */
-type RenderedRoute = Awaited<ReturnType<typeof render>>;
-
 async function openHistory(screen: Pick<RenderedRoute, 'findByTestId'>): Promise<void> {
   fireEvent.press(await screen.findByTestId('rewards-history-button'));
 }
@@ -572,7 +601,7 @@ describe('Rewards tab - transaction history comes from the ledger', () => {
     await findByTestId('rewards-balance-value');
     const readsBefore = mockFetchLedger.mock.calls.length;
 
-    fireEvent.press(await findByTestId('rewards-check-in'));
+    await pressAndSettle({ findByTestId }, 'rewards-check-in');
 
     await waitFor(() => expect(mockFetchLedger.mock.calls.length).toBeGreaterThan(readsBefore));
   });
@@ -624,7 +653,7 @@ describe('Rewards tab - redemption', () => {
   it('sends intent only to the canonical redemption call', async () => {
     const { findByTestId } = await render(<RewardsRoute />);
 
-    fireEvent.press(await findByTestId('rewards-redeem-button-redeem_vip_1d'));
+    await pressAndSettle({ findByTestId }, 'rewards-redeem-button-redeem_vip_1d');
 
     await waitFor(() => expect(mockRedeem).toHaveBeenCalledTimes(1));
 
@@ -647,7 +676,7 @@ describe('Rewards tab - redemption', () => {
     const { findByTestId } = await render(<RewardsRoute />);
 
     await findByTestId('rewards-balance-value');
-    fireEvent.press(await findByTestId('rewards-redeem-button-redeem_vip_1d'));
+    await pressAndSettle({ findByTestId }, 'rewards-redeem-button-redeem_vip_1d');
 
     await waitFor(async () =>
       expect((await findByTestId('rewards-balance-value')).props.children).toBe(
@@ -659,7 +688,7 @@ describe('Rewards tab - redemption', () => {
   it('refreshes the EXISTING entitlement after a successful redemption', async () => {
     const { findByTestId } = await render(<RewardsRoute />);
 
-    fireEvent.press(await findByTestId('rewards-redeem-button-redeem_vip_1d'));
+    await pressAndSettle({ findByTestId }, 'rewards-redeem-button-redeem_vip_1d');
 
     // Not a premium flag of its own: the one entitlement authority is
     // re-read, so series gating, profile and ads all see the same answer.
@@ -672,7 +701,7 @@ describe('Rewards tab - redemption', () => {
     await findByTestId('rewards-balance-value');
     expect(mockFetchSnapshot).toHaveBeenCalledTimes(1);
 
-    fireEvent.press(await findByTestId('rewards-redeem-button-redeem_vip_1d'));
+    await pressAndSettle({ findByTestId }, 'rewards-redeem-button-redeem_vip_1d');
 
     await waitFor(() => expect(mockFetchSnapshot).toHaveBeenCalledTimes(2));
   });
@@ -681,7 +710,7 @@ describe('Rewards tab - redemption', () => {
     const { findByTestId, findByText } = await render(<RewardsRoute />);
 
     await findByTestId('rewards-balance-value');
-    fireEvent.press(await findByTestId('rewards-redeem-button-redeem_vip_3d'));
+    await pressAndSettle({ findByTestId }, 'rewards-redeem-button-redeem_vip_3d');
 
     expect(
       await findByText(
@@ -707,7 +736,7 @@ describe('Rewards tab - redemption', () => {
     const { findByTestId, findByText } = await render(<RewardsRoute />);
 
     await findByTestId('rewards-balance-value');
-    fireEvent.press(await findByTestId('rewards-redeem-button-redeem_vip_1d'));
+    await pressAndSettle({ findByTestId }, 'rewards-redeem-button-redeem_vip_1d');
 
     expect(
       await findByText(
@@ -739,7 +768,7 @@ describe('Rewards tab - redemption', () => {
     const { findByTestId, findByText } = await render(<RewardsRoute />);
 
     await findByTestId('rewards-balance-value');
-    fireEvent.press(await findByTestId('rewards-redeem-button-redeem_vip_1d'));
+    await pressAndSettle({ findByTestId }, 'rewards-redeem-button-redeem_vip_1d');
 
     expect(
       await findByText(
@@ -758,7 +787,7 @@ describe('Rewards tab - redemption', () => {
   it('never redeems an offer the server has not enabled', async () => {
     const { findByTestId } = await render(<RewardsRoute />);
 
-    fireEvent.press(await findByTestId('rewards-redeem-button-redeem_vip_7d'));
+    await pressAndSettle({ findByTestId }, 'rewards-redeem-button-redeem_vip_7d');
 
     await waitFor(async () => expect(await findByTestId('rewards-action-banner')).toBeTruthy());
     expect(mockRedeem).not.toHaveBeenCalled();
@@ -769,7 +798,7 @@ describe('Rewards tab - redemption', () => {
 
     const { findByTestId, findByText } = await render(<RewardsRoute />);
 
-    fireEvent.press(await findByTestId('rewards-redeem-button-redeem_vip_1d'));
+    await pressAndSettle({ findByTestId }, 'rewards-redeem-button-redeem_vip_1d');
 
     expect(await findByText(idCopy['rewards.errorNetwork'])).toBeTruthy();
     expect(mockRefreshEntitlement).not.toHaveBeenCalled();

@@ -9,6 +9,7 @@ import { FeedBottomGap, Typography } from '@/constants/theme';
 import { useClearDisplayState } from '@/hooks/use-clear-display-state';
 import { ApiError } from '@/services/api/client';
 import { resetPlaybackInvariantForTests } from '@/services/debug/playback-invariant';
+import { resetPlaybackOwnershipForTests } from '@/services/playback/playback-ownership';
 import type { Episode } from '@/types/series';
 import type {
   HlsPlaybackAuthorization,
@@ -187,6 +188,23 @@ jest.mock('expo-video', () => {
           seekBy: jest.fn(),
           rateWrites,
         };
+
+        // A real player STOPS when it is paused, and reports `playing: false`
+        // from that moment on. An inert `pause: jest.fn()` modelled a player
+        // that can never stop: once a test set `playing = true`, the item
+        // stayed "playing" forever, so a swiped-away item was still counted
+        // as an audible playback owner long after its pause had executed -
+        // which is what produced the [PlaybackInvariantViolation] pairs in
+        // the pre-push log for items that had, in fact, handed over cleanly.
+        //
+        // Deliberately asymmetric: `play()` does NOT set `playing = true`.
+        // That direction really is asynchronous on a device (nothing reports
+        // playing until a frame has decoded - the gap this file's poster and
+        // "buffering is not shown as paused" cases exist to cover), so tests
+        // keep driving it by hand. Stopping has no such gap.
+        player.pause.mockImplementation(() => {
+          player.playing = false;
+        });
 
         Object.defineProperty(player, 'playbackRate', {
           get: () => playbackRate,
@@ -461,6 +479,7 @@ describe('DramaFeedItem', () => {
     // The invariant registry is module-level state; without this a test that
     // ever drives a player to playing=true would leak into the next one.
     resetPlaybackInvariantForTests();
+    resetPlaybackOwnershipForTests();
     // No speed reset is needed here: the playback rate is per-item useState,
     // so it dies with the unmount at the end of each test. There is no
     // module-level speed left to leak into the next one.
@@ -2699,6 +2718,575 @@ describe('DramaFeedItem', () => {
 
       expect(allPlayers().at(-1)!.play).not.toHaveBeenCalled();
     });
+  });
+
+  // Release hardening (fix/release-playback-invariant): the feed's core rule
+  // is that at most ONE player owns active playback at any instant. The
+  // describe above proves the right player ends up playing; this one proves
+  // the HANDOFF ITSELF is ordered - the outgoing player is stopped before the
+  // incoming one starts, for every transition shape the feed supports.
+  //
+  // The ordering cases below fail against the pre-fix component: React commits
+  // passive effects in TREE order, so whenever the INCOMING item sits earlier
+  // in the tree than the outgoing one (any backward swipe), its play() was
+  // issued before the outgoing item's pause().
+  describe('single-owner handoff ordering (release before acquire)', () => {
+    type OrderedPlayer = {
+      playing: boolean;
+      play: jest.Mock;
+      pause: jest.Mock;
+    };
+
+    function feedOf(videoIds: readonly string[], activeIndex: number) {
+      return (
+        <>
+          {videoIds.map((id, index) => (
+            <DramaFeedItem
+              key={id}
+              video={buildVideo({ id })}
+              {...baseProps}
+              isActive={index === activeIndex}
+            />
+          ))}
+        </>
+      );
+    }
+
+    function playerFor(videoId: string) {
+      return findPlayerByUri(`https://media.example.com/${videoId}.mp4`) as unknown as
+        | OrderedPlayer
+        | undefined;
+    }
+
+    /** The single global call index of a spy's first call after a clear. */
+    function firstCallOrder(spy: jest.Mock) {
+      return spy.mock.invocationCallOrder[0];
+    }
+
+    function expectAtMostOneOwner(spy: jest.SpyInstance) {
+      expect(
+        spy.mock.calls.filter((call) => call[0] === '[PlaybackInvariantViolation]')
+      ).toEqual([]);
+    }
+
+    it('A: video-1 -> video-2 pauses the outgoing player before the incoming one plays', async () => {
+      jest.useFakeTimers();
+      const consoleErrorSpy = jest.spyOn(console, 'error').mockImplementation(() => undefined);
+
+      try {
+        const { rerender } = await renderFeedItem(feedOf(['video-1', 'video-2'], 0));
+        await act(async () => {
+          await jest.advanceTimersByTimeAsync(TEST_PLAYBACK_AUTH_SETTLE_MS);
+        });
+
+        const playerA = playerFor('video-1')!;
+
+        playerA.playing = true;
+        await act(async () => {
+          rerender(feedOf(['video-1', 'video-2'], 0));
+        });
+
+        playerA.pause.mockClear();
+
+        await act(async () => {
+          rerender(feedOf(['video-1', 'video-2'], 1));
+        });
+        await act(async () => {
+          await jest.advanceTimersByTimeAsync(TEST_PLAYBACK_AUTH_SETTLE_MS);
+        });
+
+        const playerB = playerFor('video-2')!;
+
+        expect(firstCallOrder(playerA.pause)).toBeLessThan(firstCallOrder(playerB.play));
+        expect(playerA.playing).toBe(false);
+        expectAtMostOneOwner(consoleErrorSpy);
+      } finally {
+        consoleErrorSpy.mockRestore();
+        jest.useRealTimers();
+      }
+    });
+
+    it('B: video-1 -> video-3 leaves only video-3 owning playback, with no overlap', async () => {
+      jest.useFakeTimers();
+      const consoleErrorSpy = jest.spyOn(console, 'error').mockImplementation(() => undefined);
+
+      try {
+        const ids = ['video-1', 'video-2', 'video-3'];
+        const { rerender } = await renderFeedItem(feedOf(ids, 0));
+        await act(async () => {
+          await jest.advanceTimersByTimeAsync(TEST_PLAYBACK_AUTH_SETTLE_MS);
+        });
+
+        const playerA = playerFor('video-1')!;
+
+        playerA.playing = true;
+        await act(async () => {
+          rerender(feedOf(ids, 0));
+        });
+
+        playerA.pause.mockClear();
+
+        // Straight past video-2 to video-3.
+        await act(async () => {
+          rerender(feedOf(ids, 2));
+        });
+        await act(async () => {
+          await jest.advanceTimersByTimeAsync(TEST_PLAYBACK_AUTH_SETTLE_MS);
+        });
+
+        const playerC = playerFor('video-3')!;
+
+        expect(firstCallOrder(playerA.pause)).toBeLessThan(firstCallOrder(playerC.play));
+        expect(playerA.playing).toBe(false);
+        expect(playerFor('video-2')).toBeUndefined();
+        expectAtMostOneOwner(consoleErrorSpy);
+      } finally {
+        consoleErrorSpy.mockRestore();
+        jest.useRealTimers();
+      }
+    });
+
+    it('C: active -> inactive -> active re-acquires ownership without a second owner', async () => {
+      jest.useFakeTimers();
+      const consoleErrorSpy = jest.spyOn(console, 'error').mockImplementation(() => undefined);
+
+      try {
+        const ids = ['video-1', 'video-2'];
+        const { rerender } = await renderFeedItem(feedOf(ids, 0));
+        await act(async () => {
+          await jest.advanceTimersByTimeAsync(TEST_PLAYBACK_AUTH_SETTLE_MS);
+        });
+
+        const playerA = playerFor('video-1')!;
+
+        playerA.playing = true;
+        await act(async () => {
+          rerender(feedOf(ids, 0));
+        });
+
+        // Away...
+        await act(async () => {
+          rerender(feedOf(ids, 1));
+        });
+        await act(async () => {
+          await jest.advanceTimersByTimeAsync(TEST_PLAYBACK_AUTH_SETTLE_MS);
+        });
+
+        const playerB = playerFor('video-2')!;
+
+        playerB.playing = true;
+        await act(async () => {
+          rerender(feedOf(ids, 1));
+        });
+
+        playerB.pause.mockClear();
+        playerFor('video-1')!.play.mockClear();
+
+        // ...and BACK. video-1 is earlier in the tree, so React reaches its
+        // effect FIRST - the case the ownership registry exists to order.
+        await act(async () => {
+          rerender(feedOf(ids, 0));
+        });
+        await act(async () => {
+          await jest.advanceTimersByTimeAsync(TEST_PLAYBACK_AUTH_SETTLE_MS);
+        });
+
+        const returnedA = playerFor('video-1')!;
+
+        expect(firstCallOrder(playerB.pause)).toBeLessThan(firstCallOrder(returnedA.play));
+        expect(playerB.playing).toBe(false);
+        expectAtMostOneOwner(consoleErrorSpy);
+      } finally {
+        consoleErrorSpy.mockRestore();
+        jest.useRealTimers();
+      }
+    });
+
+    it('D: rapid sequential active-index changes never leave two owners', async () => {
+      jest.useFakeTimers();
+      const consoleErrorSpy = jest.spyOn(console, 'error').mockImplementation(() => undefined);
+
+      try {
+        const ids = ['video-1', 'video-2', 'video-3'];
+        const { rerender } = await renderFeedItem(feedOf(ids, 0));
+
+        // Forward, backward, forward again - with each landing confirmed as
+        // genuinely playing, so the invariant registry has real state to see.
+        for (const activeIndex of [1, 2, 1, 0, 2]) {
+          await act(async () => {
+            rerender(feedOf(ids, activeIndex));
+          });
+          await act(async () => {
+            await jest.advanceTimersByTimeAsync(TEST_PLAYBACK_AUTH_SETTLE_MS);
+          });
+
+          const landed = playerFor(ids[activeIndex]);
+
+          if (landed) {
+            landed.playing = true;
+            await act(async () => {
+              rerender(feedOf(ids, activeIndex));
+            });
+          }
+        }
+
+        const stillPlaying = ids
+          .map((id) => playerFor(id))
+          .filter((player) => player?.playing === true);
+
+        expect(stillPlaying).toHaveLength(1);
+        expect(playerFor('video-3')?.playing).toBe(true);
+        expectAtMostOneOwner(consoleErrorSpy);
+      } finally {
+        consoleErrorSpy.mockRestore();
+        jest.useRealTimers();
+      }
+    });
+
+    it('E/F: an HLS owner hands over to an MP4 item in the same ordered way', async () => {
+      jest.useFakeTimers();
+      const consoleErrorSpy = jest.spyOn(console, 'error').mockImplementation(() => undefined);
+
+      try {
+        // video-1 authorizes as HLS, video-2 as legacy MP4 - the source-kind
+        // switch must not create a second owner.
+        mockGetPlaybackAuthorization.mockImplementation((videoId: string) =>
+          Promise.resolve(
+            videoId === 'video-1'
+              ? buildHlsPlaybackAuthorization({
+                  masterUrl: 'https://gateway.example.com/videos/video-1/master.m3u8',
+                })
+              : buildPlaybackAuthorization({
+                  playbackUrl: `https://media.example.com/${videoId}.mp4`,
+                })
+          )
+        );
+
+        const ids = ['video-1', 'video-2'];
+        const { rerender } = await renderFeedItem(feedOf(ids, 0));
+        await act(async () => {
+          await jest.advanceTimersByTimeAsync(TEST_PLAYBACK_AUTH_SETTLE_MS);
+        });
+
+        const hlsPlayer = findPlayerByUri(
+          'https://gateway.example.com/videos/video-1/master.m3u8'
+        ) as unknown as OrderedPlayer;
+
+        hlsPlayer.playing = true;
+        await act(async () => {
+          rerender(feedOf(ids, 0));
+        });
+
+        hlsPlayer.pause.mockClear();
+
+        await act(async () => {
+          rerender(feedOf(ids, 1));
+        });
+        await act(async () => {
+          await jest.advanceTimersByTimeAsync(TEST_PLAYBACK_AUTH_SETTLE_MS);
+        });
+
+        const mp4Player = playerFor('video-2')!;
+
+        expect(firstCallOrder(hlsPlayer.pause)).toBeLessThan(firstCallOrder(mp4Player.play));
+        expect(hlsPlayer.playing).toBe(false);
+        expectAtMostOneOwner(consoleErrorSpy);
+      } finally {
+        consoleErrorSpy.mockRestore();
+        jest.useRealTimers();
+      }
+    });
+
+    it('G: a replaced player generation stops owning playback, and cannot pause its replacement', async () => {
+      jest.useFakeTimers();
+      const consoleErrorSpy = jest.spyOn(console, 'error').mockImplementation(() => undefined);
+
+      try {
+        mockGetPlaybackAuthorization.mockResolvedValueOnce(
+          buildPlaybackAuthorization({
+            playbackUrl: 'https://media.example.com/first-grant.mp4',
+            expiresAt: new Date(Date.now() + 40000).toISOString(),
+          })
+        );
+        mockGetPlaybackAuthorization.mockResolvedValueOnce(
+          buildPlaybackAuthorization({ playbackUrl: 'https://media.example.com/second-grant.mp4' })
+        );
+
+        const video = buildVideo();
+        const { rerender } = await renderFeedItem(
+          <DramaFeedItem video={video} {...baseProps} isActive />
+        );
+
+        const outgoing = findPlayerByUri(
+          'https://media.example.com/first-grant.mp4'
+        ) as unknown as OrderedPlayer;
+
+        outgoing.playing = true;
+        await act(async () => {
+          rerender(<DramaFeedItem video={video} {...baseProps} isActive />);
+        });
+
+        // The proactive refresh replaces the player mid-playback.
+        await act(async () => {
+          await jest.advanceTimersByTimeAsync(10000);
+        });
+
+        const incoming = findPlayerByUri(
+          'https://media.example.com/second-grant.mp4'
+        ) as unknown as OrderedPlayer;
+
+        expect(incoming).not.toBe(outgoing);
+        expect(outgoing.playing).toBe(false);
+
+        // The superseded generation must not be able to pause the live one.
+        incoming.playing = true;
+        incoming.pause.mockClear();
+        await act(async () => {
+          rerender(<DramaFeedItem video={video} {...baseProps} isActive />);
+        });
+
+        expect(incoming.pause).not.toHaveBeenCalled();
+        expect(incoming.playing).toBe(true);
+        expectAtMostOneOwner(consoleErrorSpy);
+      } finally {
+        consoleErrorSpy.mockRestore();
+        jest.useRealTimers();
+      }
+    });
+
+    it('H: losing and regaining screen focus never produces a second owner', async () => {
+      jest.useFakeTimers();
+      const consoleErrorSpy = jest.spyOn(console, 'error').mockImplementation(() => undefined);
+
+      try {
+        const video = buildVideo();
+        const { rerender } = await renderFeedItem(
+          <DramaFeedItem video={video} {...baseProps} isActive isScreenFocused />
+        );
+        await act(async () => {
+          await jest.advanceTimersByTimeAsync(TEST_PLAYBACK_AUTH_SETTLE_MS);
+        });
+
+        const player = playerFor('video-1')!;
+
+        player.playing = true;
+        await act(async () => {
+          rerender(<DramaFeedItem video={video} {...baseProps} isActive isScreenFocused />);
+        });
+
+        // Blur: the feed gives up playback entirely.
+        await act(async () => {
+          rerender(
+            <DramaFeedItem video={video} {...baseProps} isActive isScreenFocused={false} />
+          );
+        });
+
+        expect(player.playing).toBe(false);
+
+        // Focus again: the same item re-acquires, alone.
+        player.play.mockClear();
+        await act(async () => {
+          rerender(<DramaFeedItem video={video} {...baseProps} isActive isScreenFocused />);
+        });
+
+        expect(player.play).toHaveBeenCalled();
+        expectAtMostOneOwner(consoleErrorSpy);
+      } finally {
+        consoleErrorSpy.mockRestore();
+        jest.useRealTimers();
+      }
+    });
+
+    it('I: app background then foreground re-acquires exactly one owner', async () => {
+      jest.useFakeTimers();
+      const consoleErrorSpy = jest.spyOn(console, 'error').mockImplementation(() => undefined);
+      const appStateListeners: ((state: string) => void)[] = [];
+
+      jest.spyOn(AppState, 'addEventListener').mockImplementation(((
+        _event: string,
+        listener: (state: string) => void
+      ) => {
+        appStateListeners.push(listener);
+
+        return { remove: jest.fn() };
+      }) as never);
+
+      try {
+        const video = buildVideo();
+        const { rerender } = await renderFeedItem(
+          <DramaFeedItem video={video} {...baseProps} isActive />
+        );
+        await act(async () => {
+          await jest.advanceTimersByTimeAsync(TEST_PLAYBACK_AUTH_SETTLE_MS);
+        });
+
+        const player = playerFor('video-1')!;
+
+        player.playing = true;
+        await act(async () => {
+          rerender(<DramaFeedItem video={video} {...baseProps} isActive />);
+        });
+
+        await act(async () => {
+          appStateListeners.forEach((listener) => listener('background'));
+        });
+
+        expect(player.playing).toBe(false);
+
+        player.play.mockClear();
+        await act(async () => {
+          appStateListeners.forEach((listener) => listener('active'));
+        });
+
+        expect(player.play).toHaveBeenCalled();
+        expectAtMostOneOwner(consoleErrorSpy);
+      } finally {
+        consoleErrorSpy.mockRestore();
+        jest.useRealTimers();
+      }
+    });
+
+    it('J: a MANUALLY paused outgoing item still hands over cleanly', async () => {
+      jest.useFakeTimers();
+      const consoleErrorSpy = jest.spyOn(console, 'error').mockImplementation(() => undefined);
+
+      try {
+        const ids = ['video-1', 'video-2'];
+        const { rerender, getAllByTestId } = await renderFeedItem(feedOf(ids, 0));
+        await act(async () => {
+          await jest.advanceTimersByTimeAsync(TEST_PLAYBACK_AUTH_SETTLE_MS);
+        });
+
+        const playerA = playerFor('video-1')!;
+
+        playerA.playing = true;
+        await act(async () => {
+          rerender(feedOf(ids, 0));
+        });
+
+        // The viewer pauses video-1 by hand - it gives up ownership here,
+        // not on the swipe. Both items render a tap target; index 0 is the
+        // active one (a tap on an inactive item is a no-op by design).
+        await act(async () => {
+          fireEvent.press(getAllByTestId('feed-item-play-pause')[0]);
+        });
+
+        expect(playerA.playing).toBe(false);
+
+        await act(async () => {
+          rerender(feedOf(ids, 1));
+        });
+        await act(async () => {
+          await jest.advanceTimersByTimeAsync(TEST_PLAYBACK_AUTH_SETTLE_MS);
+        });
+
+        const playerB = playerFor('video-2')!;
+
+        expect(playerB.play).toHaveBeenCalled();
+        expect(playerA.playing).toBe(false);
+        expectAtMostOneOwner(consoleErrorSpy);
+      } finally {
+        consoleErrorSpy.mockRestore();
+        jest.useRealTimers();
+      }
+    });
+
+    it('K: a late authorization for a deactivated item cannot take ownership back', async () => {
+      jest.useFakeTimers();
+      const consoleErrorSpy = jest.spyOn(console, 'error').mockImplementation(() => undefined);
+
+      try {
+        const deferred = createDeferred<Mp4PlaybackAuthorization>();
+
+        mockGetPlaybackAuthorization.mockImplementation((videoId: string) =>
+          videoId === 'video-1'
+            ? deferred.promise
+            : Promise.resolve(
+                buildPlaybackAuthorization({
+                  playbackUrl: `https://media.example.com/${videoId}.mp4`,
+                })
+              )
+        );
+
+        const ids = ['video-1', 'video-2'];
+        const { rerender } = await renderFeedItem(feedOf(ids, 0));
+
+        // video-1 leaves the active slot while its authorization is still in
+        // flight; video-2 lands and starts playing.
+        await act(async () => {
+          rerender(feedOf(ids, 1));
+        });
+        await act(async () => {
+          await jest.advanceTimersByTimeAsync(TEST_PLAYBACK_AUTH_SETTLE_MS);
+        });
+
+        const playerB = playerFor('video-2')!;
+
+        playerB.playing = true;
+        await act(async () => {
+          rerender(feedOf(ids, 1));
+        });
+
+        playerB.pause.mockClear();
+
+        // The stale grant finally resolves.
+        await act(async () => {
+          deferred.resolve(
+            buildPlaybackAuthorization({ playbackUrl: 'https://media.example.com/video-1.mp4' })
+          );
+        });
+        await act(async () => {
+          await jest.advanceTimersByTimeAsync(TEST_PLAYBACK_AUTH_SETTLE_MS);
+        });
+
+        expect(playerFor('video-1')?.play).toBeUndefined();
+        expect(playerB.pause).not.toHaveBeenCalled();
+        expect(playerB.playing).toBe(true);
+        expectAtMostOneOwner(consoleErrorSpy);
+      } finally {
+        consoleErrorSpy.mockRestore();
+        jest.useRealTimers();
+      }
+    });
+
+    it('L: a ten-item feed paged end to end never reports two playing players', async () => {
+      jest.useFakeTimers();
+      const consoleErrorSpy = jest.spyOn(console, 'error').mockImplementation(() => undefined);
+
+      try {
+        const ids = Array.from({ length: 10 }, (_, index) => `video-${index + 1}`);
+        const { rerender } = await renderFeedItem(feedOf(ids, 0));
+
+        for (let activeIndex = 0; activeIndex < ids.length; activeIndex += 1) {
+          await act(async () => {
+            rerender(feedOf(ids, activeIndex));
+          });
+          await act(async () => {
+            await jest.advanceTimersByTimeAsync(TEST_PLAYBACK_AUTH_SETTLE_MS);
+          });
+
+          const landed = playerFor(ids[activeIndex]);
+
+          if (landed) {
+            landed.playing = true;
+            await act(async () => {
+              rerender(feedOf(ids, activeIndex));
+            });
+          }
+
+          const playingNow = ids
+            .map((id) => playerFor(id))
+            .filter((player) => player?.playing === true);
+
+          expect(playingNow).toHaveLength(1);
+        }
+
+        expectAtMostOneOwner(consoleErrorSpy);
+      } finally {
+        consoleErrorSpy.mockRestore();
+        jest.useRealTimers();
+      }
+    }, 30000);
   });
 
   describe('Slice 11M: playback authorization', () => {
@@ -5077,6 +5665,7 @@ describe('auto clear display on idle', () => {
     // `-t` filtered runs).
     jest.useFakeTimers();
     resetPlaybackInvariantForTests();
+    resetPlaybackOwnershipForTests();
     jest
       .spyOn(AppState, 'addEventListener')
       .mockImplementation((() => ({ remove: jest.fn() })) as never);
@@ -5573,6 +6162,17 @@ describe('auto clear display on idle', () => {
       });
       expect(view.queryAllByTestId(KEBAB_TEST_ID)).toHaveLength(2);
 
+      // A was genuinely PAUSED when it lost the active slot, so its player
+      // reports playing:false until it resumes - the countdown requires
+      // confirmed frames, so re-arm it the same way A's first activation
+      // above did. (Before the mock's pause() actually stopped the player,
+      // `playing` stayed true straight through the swipe away and back,
+      // which let this run without ever modelling the resume.)
+      playerA.playing = true;
+      await act(async () => {
+        view.rerender(<AutoClearHarness videos={videos} activeVideoId="video-1" />);
+      });
+
       // Neither B's cancelled timer (2s remaining) nor any older A-era
       // timer may fire; only A's OWN fresh countdown - a full delay from
       // the swipe-back - hides the chrome.
@@ -5638,7 +6238,7 @@ describe('auto clear display on idle', () => {
         return { remove: jest.fn() };
       }) as never);
 
-      const { view } = await renderPlayingItem();
+      const { video, view, player } = await renderPlayingItem();
 
       await advanceIdleTime(1500);
       await act(async () => {
@@ -5651,6 +6251,14 @@ describe('auto clear display on idle', () => {
 
       await act(async () => {
         appStateListeners.forEach((listener) => listener('active'));
+      });
+
+      // Backgrounding PAUSED the player, so it reports playing:false until
+      // playback actually resumes. Model that resume explicitly - the
+      // countdown requires confirmed frames, not merely a foreground app.
+      player.playing = true;
+      await act(async () => {
+        view.rerender(<AutoClearHarness videos={[video]} activeVideoId={video.id} />);
       });
 
       // Fresh countdown, never "remaining time while backgrounded".

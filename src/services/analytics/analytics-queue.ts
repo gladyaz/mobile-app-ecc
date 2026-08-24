@@ -1,6 +1,7 @@
 import { Platform } from 'react-native';
 
 import { getTokens } from '@/services/auth/token-store';
+import { isDemoMode } from '@/services/demo/demo-mode';
 import {
   AnalyticsEventInput,
   postAnalyticsEvents,
@@ -47,6 +48,13 @@ export function trackEvent(
   eventName: string,
   properties?: Record<string, string | number | boolean>
 ): void {
+  // Demo sessions have inert local tokens. Do not let their normal
+  // authenticated shape queue telemetry that would later try to reach the
+  // backend after an offline interaction.
+  if (isDemoMode()) {
+    return;
+  }
+
   if (!getTokens()) {
     return;
   }
@@ -78,6 +86,11 @@ export function trackEvent(
 
 /** Flushes the buffer now. Failures drop the batch silently, by design. */
 export async function flushAnalyticsQueue(): Promise<void> {
+  if (isDemoMode()) {
+    buffer = [];
+    return;
+  }
+
   if (isFlushing || buffer.length === 0 || !getTokens()) {
     return;
   }

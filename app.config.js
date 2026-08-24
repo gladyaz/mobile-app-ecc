@@ -77,28 +77,31 @@ function withGoogleSignIn(config) {
 }
 
 module.exports = ({ config }) => {
-  if (!isDemoBuild()) {
-    if (isAdMobExcludedFromAutolinking()) {
-      throw new Error(
-        `This branch excludes ${ADMOB_MODULE} from autolinking so the offline demo build can ` +
-          'compile. A production build made from it would ship with no ads and report nothing. ' +
-          `Before building for production: remove the "expo.autolinking.exclude" entry from ` +
-          'package.json and fix the play-services-ads / Kotlin version conflict that made it ' +
-          'necessary.'
-      );
-    }
-
-    return withGoogleSignIn(config);
+  if (!isDemoBuild() && isAdMobExcludedFromAutolinking()) {
+    throw new Error(
+      `This branch excludes ${ADMOB_MODULE} from autolinking so the offline demo build can ` +
+        'compile. A production build made from it would ship with no ads and report nothing. ' +
+        `Before building for production: remove the "expo.autolinking.exclude" entry from ` +
+        'package.json and fix the play-services-ads / Kotlin version conflict that made it ' +
+        'necessary.'
+    );
   }
 
-  // Demo builds switch ads off and never mount the ads bridge, so the plugin's
-  // manifest entries would point at a module that is not in the binary.
-  return withGoogleSignIn({
-    ...config,
-    plugins: (config.plugins ?? []).filter((plugin) => {
-      const name = Array.isArray(plugin) ? plugin[0] : plugin;
+  // Keep the AdMob config plugin whenever its native module is linked.
+  // `MobileAdsInitProvider` runs before JavaScript and crashes Android when
+  // the required application id metadata is absent. Demo mode already
+  // suppresses AdsBridge and every ad request at runtime; retaining the
+  // plugin's test app-id metadata only keeps the release APK launchable.
+  const resolvedConfig = isAdMobExcludedFromAutolinking()
+    ? {
+        ...config,
+        plugins: (config.plugins ?? []).filter((plugin) => {
+          const name = Array.isArray(plugin) ? plugin[0] : plugin;
 
-      return name !== ADMOB_MODULE;
-    }),
-  });
+          return name !== ADMOB_MODULE;
+        }),
+      }
+    : config;
+
+  return withGoogleSignIn(resolvedConfig);
 };

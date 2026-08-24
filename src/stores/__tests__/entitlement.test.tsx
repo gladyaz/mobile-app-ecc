@@ -2,24 +2,30 @@ import { act, render, renderHook, waitFor } from '@testing-library/react-native'
 import { Text } from 'react-native';
 
 import { getMyEntitlement } from '@/services/entitlement/entitlement-service';
+import { getDemoEntitlement } from '@/services/demo/demo-rewards';
 import { useAuth } from '@/stores/auth';
 import { EntitlementProvider, useEntitlement } from '@/stores/entitlement';
 
 jest.mock('@/stores/auth');
 jest.mock('@/services/entitlement/entitlement-service');
+jest.mock('@/services/demo/demo-rewards');
 
 const mockedUseAuth = useAuth as jest.Mock;
 const mockedGetMyEntitlement = getMyEntitlement as jest.MockedFunction<typeof getMyEntitlement>;
+const mockedGetDemoEntitlement = getDemoEntitlement as jest.MockedFunction<typeof getDemoEntitlement>;
+const ORIGINAL_DEMO_MODE = process.env.EXPO_PUBLIC_DEMO_MODE;
 
 function mockAuth(overrides?: {
   isAuthenticated?: boolean;
   isHydrated?: boolean;
   user?: { id: string; name: string; username: string; email: string } | null;
+  sessionVersion?: number;
 }) {
   mockedUseAuth.mockReturnValue({
     isAuthenticated: overrides?.isAuthenticated ?? false,
     isHydrated: overrides?.isHydrated ?? true,
     user: overrides?.user ?? null,
+    sessionVersion: overrides?.sessionVersion ?? 0,
     login: jest.fn(),
     logout: jest.fn(),
   });
@@ -34,6 +40,11 @@ const USER_A = { id: 'user-a', name: 'A', username: 'a', email: 'a@example.test'
 const USER_B = { id: 'user-b', name: 'B', username: 'b', email: 'b@example.test' };
 
 afterEach(() => {
+  if (ORIGINAL_DEMO_MODE === undefined) {
+    delete process.env.EXPO_PUBLIC_DEMO_MODE;
+  } else {
+    process.env.EXPO_PUBLIC_DEMO_MODE = ORIGINAL_DEMO_MODE;
+  }
   jest.clearAllMocks();
 });
 
@@ -48,6 +59,24 @@ describe('EntitlementProvider', () => {
     );
 
     expect(getByTestId('is-premium').props.children).toBe('false');
+    expect(mockedGetMyEntitlement).not.toHaveBeenCalled();
+  });
+
+  it('reads the local demo entitlement instead of calling the backend', async () => {
+    process.env.EXPO_PUBLIC_DEMO_MODE = 'true';
+    mockAuth({ isAuthenticated: true, user: USER_A });
+    mockedGetDemoEntitlement.mockResolvedValue({
+      isPremium: true,
+      expiresAt: '2026-12-31T00:00:00.000Z',
+    });
+
+    const { getByTestId } = await render(
+      <EntitlementProvider>
+        <EntitlementProbe />
+      </EntitlementProvider>
+    );
+
+    await waitFor(() => expect(getByTestId('is-premium').props.children).toBe('true'));
     expect(mockedGetMyEntitlement).not.toHaveBeenCalled();
   });
 
@@ -184,6 +213,40 @@ describe('EntitlementProvider', () => {
     // render-time gate itself (not the fetch) is what produces "false" — a
     // naive implementation without the userId match would still show
     // "true" forever and this assertion would time out and fail.
+    await waitFor(() => expect(getByTestId('is-premium').props.children).toBe('true'));
+  });
+
+  it('does not leak a stale entitlement when the same demo user starts a new session', async () => {
+    // The offline build deliberately reuses one stable demo user id so its
+    // local likes/saves/progress persist. That must not make a status from a
+    // PRE-reset login count for the fresh login after demo data is cleared.
+    mockAuth({ isAuthenticated: true, user: USER_A, sessionVersion: 1 });
+    mockedGetDemoEntitlement.mockResolvedValue({
+      isPremium: true,
+      expiresAt: '2026-12-31T00:00:00.000Z',
+    });
+    process.env.EXPO_PUBLIC_DEMO_MODE = 'true';
+
+    const { getByTestId, rerender } = await render(
+      <EntitlementProvider>
+        <EntitlementProbe />
+      </EntitlementProvider>
+    );
+
+    await waitFor(() => expect(getByTestId('is-premium').props.children).toBe('true'));
+
+    mockAuth({ isAuthenticated: true, user: USER_A, sessionVersion: 2 });
+    mockedGetDemoEntitlement.mockReturnValue(new Promise(() => {}));
+    rerender(
+      <EntitlementProvider>
+        <EntitlementProbe />
+      </EntitlementProvider>
+    );
+
+    // React Native schedules the rerender through `act`, so wait for the
+    // render-time session gate to see the new auth-context value. The fetch
+    // intentionally never resolves: this can only pass if the old session's
+    // value is rejected before a new entitlement response exists.
     await waitFor(() => expect(getByTestId('is-premium').props.children).toBe('false'));
   });
 

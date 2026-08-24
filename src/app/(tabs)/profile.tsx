@@ -1,9 +1,11 @@
 import { LinearGradient } from 'expo-linear-gradient';
 import { router } from 'expo-router';
 import { SymbolView } from 'expo-symbols';
+import { useCallback } from 'react';
 import { Alert, Pressable, StyleSheet, Text, View } from 'react-native';
 
 import { FontFamily, Gradients, Palette, Radius } from '@/constants/theme';
+import { resetDemoPersistedState } from '@/services/demo/demo-reset';
 import { isDemoMode } from '@/services/demo/demo-mode';
 import { resetAllPersistedState } from '@/services/storage/local-storage';
 import { useAuth } from '@/stores/auth';
@@ -31,6 +33,28 @@ function DevResetButton() {
       }}
       style={({ pressed }) => [styles.devResetButton, pressed && styles.buttonPressed]}>
       <Text style={styles.devResetButtonText}>Reset Local Data (Dev)</Text>
+    </Pressable>
+  );
+}
+
+/**
+ * The release APK's small recovery control. It is deliberately only visible
+ * with the compile-time demo flag: a presenter can return the phone to the
+ * seeded, signed-out state between handoffs without exposing a development
+ * tool in the real app.
+ */
+function DemoResetButton({ onReset }: { readonly onReset: () => void }) {
+  if (!isDemoMode()) {
+    return null;
+  }
+
+  return (
+    <Pressable
+      accessibilityRole="button"
+      onPress={onReset}
+      style={({ pressed }) => [styles.demoResetButton, pressed && styles.buttonPressed]}
+      testID="demo-reset-button">
+      <Text style={styles.demoResetButtonText}>Reset demo data</Text>
     </Pressable>
   );
 }
@@ -78,6 +102,26 @@ export default function ProfileScreen() {
   const { isAuthenticated, logout, user } = useAuth();
   const { savedVideoIds, likedVideoIds } = useVideoInteractions();
   const { showToast } = useToast();
+  const handleDemoReset = useCallback(() => {
+    Alert.alert(
+      'Reset demo data?',
+      'This signs out and restores the demo wallet, rewards, likes, saves, and progress.',
+      [
+        { text: 'Cancel', style: 'cancel' },
+        {
+          text: 'Reset',
+          style: 'destructive',
+          onPress: () => {
+            void (async () => {
+              await resetDemoPersistedState();
+              await logout();
+              showToast('Demo data reset.');
+            })();
+          },
+        },
+      ]
+    );
+  }, [logout, showToast]);
 
   if (isAuthenticated && user) {
     // Never `user.id`: a cuid is a database key, and rendering one where a
@@ -88,7 +132,10 @@ export default function ProfileScreen() {
 
     return (
       <View style={styles.container}>
-        <Text style={styles.title}>{t('profile.title')}</Text>
+        <View style={styles.titleRow}>
+          <Text style={styles.title}>{t('profile.title')}</Text>
+          {isDemoMode() ? <Text style={styles.demoBadge}>DEMO</Text> : null}
+        </View>
 
         <View style={styles.identityRow}>
           <LinearGradient
@@ -219,13 +266,17 @@ export default function ProfileScreen() {
         </Pressable>
 
         <DevResetButton />
+        <DemoResetButton onReset={handleDemoReset} />
       </View>
     );
   }
 
   return (
     <View style={styles.container}>
-      <Text style={styles.title}>{t('profile.title')}</Text>
+      <View style={styles.titleRow}>
+        <Text style={styles.title}>{t('profile.title')}</Text>
+        {isDemoMode() ? <Text style={styles.demoBadge}>DEMO</Text> : null}
+      </View>
       <View style={styles.guestState}>
         <View style={styles.guestAvatar}>
           <SymbolView
@@ -254,6 +305,7 @@ export default function ProfileScreen() {
         <LanguagePicker />
 
         <DevResetButton />
+        <DemoResetButton onReset={handleDemoReset} />
       </View>
     </View>
   );
@@ -270,6 +322,21 @@ const styles = StyleSheet.create({
     fontSize: 26,
     fontFamily: FontFamily.extraBold,
     color: Palette.text,
+  },
+  titleRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 9,
+  },
+  demoBadge: {
+    paddingHorizontal: 7,
+    paddingVertical: 3,
+    borderRadius: Radius.pill,
+    backgroundColor: 'rgba(255, 122, 26, 0.14)',
+    color: Palette.primaryHover,
+    fontSize: 10,
+    fontFamily: FontFamily.extraBold,
+    letterSpacing: 0.7,
   },
   guestState: {
     flex: 1,
@@ -437,6 +504,18 @@ const styles = StyleSheet.create({
     fontSize: 14,
     fontFamily: FontFamily.bold,
     color: Palette.text,
+  },
+  demoResetButton: {
+    alignSelf: 'center',
+    marginTop: 14,
+    paddingHorizontal: 12,
+    paddingVertical: 8,
+    borderRadius: Radius.pill,
+  },
+  demoResetButtonText: {
+    fontSize: 12,
+    fontFamily: FontFamily.bold,
+    color: Palette.textMuted,
   },
   internalBadge: {
     fontSize: 9,

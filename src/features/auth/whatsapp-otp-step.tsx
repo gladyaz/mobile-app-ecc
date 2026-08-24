@@ -25,6 +25,8 @@ type WhatsAppOtpStepProps = {
   readonly onVerify: () => void;
   readonly onResend: () => void;
   readonly onChangeNumber: () => void;
+  /** Present only in the explicitly offline internal demo. */
+  readonly demoOtpCode?: string;
 };
 
 /**
@@ -48,6 +50,7 @@ export function WhatsAppOtpStep({
   onVerify,
   onResend,
   onChangeNumber,
+  demoOtpCode,
 }: WhatsAppOtpStepProps) {
   const { t } = useTranslation();
   const isBusy = isVerifying || isResending;
@@ -56,7 +59,11 @@ export function WhatsAppOtpStep({
     <View style={styles.step}>
       {formError ? <AuthErrorBanner message={formError} testID="whatsapp-error" /> : null}
 
-      <Text style={styles.sentTo}>{t('whatsapp.otpSubtitle', { phone: maskedPhone })}</Text>
+      <Text style={styles.sentTo} testID={demoOtpCode ? 'whatsapp-demo-otp-hint' : undefined}>
+        {demoOtpCode
+          ? t('whatsapp.demoOtpHint', { code: demoOtpCode })
+          : t('whatsapp.otpSubtitle', { phone: maskedPhone })}
+      </Text>
 
       <AuthTextField
         accessibilityLabel={t('whatsapp.otpLabel')}

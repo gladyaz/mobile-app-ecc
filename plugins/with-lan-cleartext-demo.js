@@ -24,6 +24,14 @@ const RESOURCE_RELATIVE_PATH = path.join(
  * copy-paste.)
  */
 function resolveCleartextHost() {
+  // The standalone offline demo must never receive a LAN cleartext
+  // exemption, even if a developer's local .env still contains an API URL.
+  // Runtime has its own hard request firewall; this prevents the native
+  // manifest from advertising a backend route in the first place.
+  if (process.env.EXPO_PUBLIC_DEMO_MODE === 'true') {
+    return null;
+  }
+
   const apiBaseUrl = process.env.EXPO_PUBLIC_API_BASE_URL;
 
   if (!apiBaseUrl) {

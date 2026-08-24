@@ -20,7 +20,12 @@ import {
   verifyWhatsAppOtp,
 } from '@/services/auth/provider-auth-service';
 import * as tokenStore from '@/services/auth/token-store';
-import { buildDemoAuthResponse } from '@/services/demo/demo-auth';
+import {
+  buildDemoAuthResponse,
+  isDemoAuthTokens,
+  isDemoOtp,
+  waitForDemoAuthFeedback,
+} from '@/services/demo/demo-auth';
 import { isDemoMode } from '@/services/demo/demo-mode';
 import { getItem, removeItem, setItem, STORAGE_KEYS } from '@/services/storage/local-storage';
 import type { AuthResponse, AuthTokens, AuthUser as BackendAuthUser } from '@/types/auth';
@@ -49,6 +54,8 @@ type AuthUser = {
 type PersistedAuth = {
   readonly user: AuthUser | null;
   readonly tokens: AuthTokens | null;
+  /** Explicitly distinguishes a local demo session from a real backend session. */
+  readonly isDemoSession?: true;
 };
 
 // Bumped to 3 in Phase 10D: version 2 persisted `email: ''` and
@@ -77,6 +84,8 @@ export type GoogleLoginOutcome =
 type AuthContextValue = {
   readonly isAuthenticated: boolean;
   readonly isHydrated: boolean;
+  /** Changes whenever this device adopts or clears a session, even for the same user id. */
+  readonly sessionVersion: number;
   readonly user: AuthUser | null;
   /**
    * Email + password sign-in, and ONLY that. It never creates an account:
@@ -175,17 +184,34 @@ export function AuthProvider({ children }: PropsWithChildren) {
   const [user, setUser] = useState<AuthUser | null>(null);
   const [tokens, setTokens] = useState<AuthTokens | null>(null);
   const [isHydrated, setIsHydrated] = useState(false);
+  const [sessionVersion, setSessionVersion] = useState(0);
 
   useEffect(() => {
     getItem<PersistedAuth>(STORAGE_KEYS.auth, AUTH_STORAGE_VERSION)
       .then((persisted) => {
-        if (persisted?.user) {
+        const persistedIsDemo =
+          persisted?.isDemoSession === true || isDemoAuthTokens(persisted?.tokens);
+        // A demo session must never leak into a production build, and a real
+        // session must never make an offline APK look authenticated before a
+        // local demo button was used. This also retires sessions written by
+        // the first demo implementation, which had synthetic tokens but no
+        // explicit marker yet.
+        const isUsableInThisBuild = persisted
+          ? isDemoMode()
+            ? persistedIsDemo
+            : !persistedIsDemo
+          : false;
+
+        if (isUsableInThisBuild && persisted?.user) {
           setUser(persisted.user);
+          setSessionVersion((current) => current + 1);
         }
 
-        if (persisted?.tokens) {
+        if (isUsableInThisBuild && persisted?.tokens) {
           setTokens(persisted.tokens);
           tokenStore.setTokens(persisted.tokens);
+        } else if (persisted) {
+          void removeItem(STORAGE_KEYS.auth);
         }
       })
       .finally(() => {
@@ -228,6 +254,7 @@ export function AuthProvider({ children }: PropsWithChildren) {
 
       setUser(null);
       setTokens(null);
+      setSessionVersion((current) => current + 1);
       removeItem(STORAGE_KEYS.auth).catch(() => {
         // Best-effort cleanup, matching removeItem's own swallow-and-log-nothing contract.
       });
@@ -246,7 +273,7 @@ export function AuthProvider({ children }: PropsWithChildren) {
    * ID token, an OTP) is consumed before this point and never reaches
    * storage: only the backend's own access/refresh pair does.
    */
-  const adoptSession = useCallback(async (authResponse: AuthResponse) => {
+  const adoptSession = useCallback(async (authResponse: AuthResponse, isDemoSession = false) => {
     const derivedUser = deriveAuthUser(authResponse.user);
     const nextTokens: AuthTokens = {
       accessToken: authResponse.accessToken,
@@ -255,10 +282,12 @@ export function AuthProvider({ children }: PropsWithChildren) {
 
     setUser(derivedUser);
     setTokens(nextTokens);
+    setSessionVersion((current) => current + 1);
     tokenStore.setTokens(nextTokens);
     await setItem<PersistedAuth>(STORAGE_KEYS.auth, AUTH_STORAGE_VERSION, {
       user: derivedUser,
       tokens: nextTokens,
+      ...(isDemoSession ? { isDemoSession: true } : {}),
     });
   }, []);
 
@@ -282,7 +311,8 @@ export function AuthProvider({ children }: PropsWithChildren) {
         // why the user id is fixed. This is not the removed auto-register
         // fallback: no account is created anywhere, because a demo build
         // has no account store at all.
-        await adoptSession(buildDemoAuthResponse(email));
+        await waitForDemoAuthFeedback();
+        await adoptSession(buildDemoAuthResponse(), true);
 
         return;
       }
@@ -320,10 +350,13 @@ export function AuthProvider({ children }: PropsWithChildren) {
    */
   const loginWithGoogle = useCallback(async (): Promise<GoogleLoginOutcome> => {
     if (isDemoMode()) {
-      // Reported as an outcome rather than thrown, matching every other
-      // "this build cannot present Google" case. See
-      // `assertBackendAuthAvailable` for why the guard is here at all.
-      return { status: 'unsupported' };
+      // Keep the current button and submitting feedback, but never invoke
+      // Google's native SDK or exchange a provider credential. This is a
+      // local internal-demo session only, not OAuth.
+      await waitForDemoAuthFeedback();
+      await adoptSession(buildDemoAuthResponse(), true);
+
+      return { status: 'success' };
     }
 
     const result: GoogleSignInResult = await signInWithGoogle();
@@ -348,6 +381,20 @@ export function AuthProvider({ children }: PropsWithChildren) {
    */
   const loginWithWhatsApp = useCallback(
     async (phoneE164: string, code: string) => {
+      if (isDemoMode()) {
+        if (!isDemoOtp(code)) {
+          throw new Error('[auth] The supplied demo OTP is invalid.');
+        }
+
+        // `phoneE164` stays in this public contract so the same UI flow is
+        // exercised, but is intentionally never sent anywhere in demo mode.
+        void phoneE164;
+        await waitForDemoAuthFeedback();
+        await adoptSession(buildDemoAuthResponse(), true);
+
+        return;
+      }
+
       assertBackendAuthAvailable('loginWithWhatsApp');
 
       await adoptSession(await verifyWhatsAppOtp(phoneE164, code));
@@ -358,7 +405,7 @@ export function AuthProvider({ children }: PropsWithChildren) {
   const logout = useCallback(async () => {
     const refreshToken = tokens?.refreshToken;
 
-    if (refreshToken) {
+    if (!isDemoMode() && refreshToken) {
       try {
         await logoutRequest(refreshToken);
       } catch {
@@ -369,6 +416,7 @@ export function AuthProvider({ children }: PropsWithChildren) {
 
     setUser(null);
     setTokens(null);
+    setSessionVersion((current) => current + 1);
     tokenStore.setTokens(null);
     await removeItem(STORAGE_KEYS.auth);
 
@@ -380,13 +428,16 @@ export function AuthProvider({ children }: PropsWithChildren) {
     // Services round-trip - and callers that `await logout()` before
     // navigating (account-security.tsx, account-data.tsx) must not sit on a
     // spinner for it when the local session is already gone.
-    void signOutFromGoogle();
+    if (!isDemoMode()) {
+      void signOutFromGoogle();
+    }
   }, [tokens]);
 
   const contextValue = useMemo(
     () => ({
       isAuthenticated: Boolean(user),
       isHydrated,
+      sessionVersion,
       user,
       login,
       registerWithEmail,
@@ -394,7 +445,16 @@ export function AuthProvider({ children }: PropsWithChildren) {
       loginWithWhatsApp,
       logout,
     }),
-    [isHydrated, login, loginWithGoogle, loginWithWhatsApp, logout, registerWithEmail, user]
+    [
+      isHydrated,
+      login,
+      loginWithGoogle,
+      loginWithWhatsApp,
+      logout,
+      registerWithEmail,
+      sessionVersion,
+      user,
+    ]
   );
 
   return <AuthContext.Provider value={contextValue}>{children}</AuthContext.Provider>;

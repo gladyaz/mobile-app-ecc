@@ -38,6 +38,7 @@ let fetchMockCallsRef: unknown[][] = [];
 describe('request', () => {
   const fetchMock = jest.fn();
   const ORIGINAL_BASE_URL = process.env.EXPO_PUBLIC_API_BASE_URL;
+  const ORIGINAL_DEMO_MODE = process.env.EXPO_PUBLIC_DEMO_MODE;
 
   beforeAll(() => {
     // No prior test in this codebase exercised the real getBaseUrl() path
@@ -48,13 +49,32 @@ describe('request', () => {
 
   afterAll(() => {
     process.env.EXPO_PUBLIC_API_BASE_URL = ORIGINAL_BASE_URL;
+    if (ORIGINAL_DEMO_MODE === undefined) {
+      delete process.env.EXPO_PUBLIC_DEMO_MODE;
+    } else {
+      process.env.EXPO_PUBLIC_DEMO_MODE = ORIGINAL_DEMO_MODE;
+    }
   });
 
   beforeEach(() => {
+    // Production transport tests remain production tests even when a local
+    // developer .env enables the demo APK configuration.
+    process.env.EXPO_PUBLIC_DEMO_MODE = 'false';
     globalThis.fetch = fetchMock;
     fetchMock.mockReset();
     fetchMockCallsRef = fetchMock.mock.calls;
     __resetTokenStoreForTests();
+  });
+
+  it('hard-stops every transport before fetch in an offline demo build', async () => {
+    process.env.EXPO_PUBLIC_DEMO_MODE = 'true';
+
+    await expect(request('users/me', undefined, { requiresAuth: true })).rejects.toMatchObject({
+      status: 0,
+      code: 'DEMO_MODE_NETWORK_DISABLED',
+    });
+
+    expect(fetchMock).not.toHaveBeenCalled();
   });
 
   describe('204 No Content responses', () => {

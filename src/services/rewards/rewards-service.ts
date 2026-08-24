@@ -1,4 +1,11 @@
 import { request } from '@/services/api/client';
+import {
+  claimDemoDailyCheckIn,
+  fetchDemoRewardsLedger,
+  fetchDemoRewardsSnapshot,
+  redeemDemoReward,
+} from '@/services/demo/demo-rewards';
+import { isDemoMode } from '@/services/demo/demo-mode';
 import type {
   CheckInResponseDto,
   RedeemResponseDto,
@@ -42,6 +49,10 @@ import type {
  * check-in row.
  */
 export async function fetchRewardsSnapshot(): Promise<RewardsSnapshotDto> {
+  if (isDemoMode()) {
+    return fetchDemoRewardsSnapshot();
+  }
+
   return request<RewardsSnapshotDto>('rewards/snapshot', { method: 'GET' }, { requiresAuth: true });
 }
 
@@ -58,6 +69,10 @@ export async function fetchRewardsSnapshot(): Promise<RewardsSnapshotDto> {
  * successful no-op rather than an error to render as a failure.
  */
 export async function claimDailyCheckIn(): Promise<CheckInResponseDto> {
+  if (isDemoMode()) {
+    return claimDemoDailyCheckIn();
+  }
+
   return request<CheckInResponseDto>('rewards/check-in', { method: 'POST' }, { requiresAuth: true });
 }
 
@@ -79,6 +94,10 @@ export type FetchLedgerOptions = {
 export async function fetchRewardsLedger(
   options: FetchLedgerOptions = {}
 ): Promise<RewardLedgerPageDto> {
+  if (isDemoMode()) {
+    return fetchDemoRewardsLedger(options);
+  }
+
   const params = new URLSearchParams();
 
   if (typeof options.limit === 'number') {
@@ -118,6 +137,10 @@ export type RedeemRequest = {
  * transaction. This client grants nothing; it re-reads what the server did.
  */
 export async function redeemReward(body: RedeemRequest): Promise<RedeemResponseDto> {
+  if (isDemoMode()) {
+    return redeemDemoReward(body);
+  }
+
   return request<RedeemResponseDto>(
     'rewards/redemptions',
     {

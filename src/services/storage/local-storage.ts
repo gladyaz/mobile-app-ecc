@@ -7,6 +7,8 @@ type StorageEnvelope<T> = {
 
 export const STORAGE_KEYS = {
   auth: '@mobile-app-ecc/auth',
+  /** Internal offline-demo wallet/ledger/entitlement simulation only. */
+  demoRewards: '@mobile-app-ecc/demo-rewards',
   videoInteractions: '@mobile-app-ecc/video-interactions',
   seriesProgress: '@mobile-app-ecc/series-progress',
   language: '@mobile-app-ecc/language',

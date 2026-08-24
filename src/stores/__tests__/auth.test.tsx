@@ -122,6 +122,14 @@ function AuthProbe() {
       >
         whatsapp
       </Text>
+      <Text
+        testID="whatsapp-invalid-login"
+        onPress={() => {
+          doWhatsAppLogin('+6281234567890', '000000').catch(swallow);
+        }}
+      >
+        whatsapp invalid
+      </Text>
       <Text testID="logout" onPress={doLogout}>
         logout
       </Text>
@@ -604,7 +612,7 @@ describe('AuthProvider', () => {
     });
   });
 
-  describe('demo builds cannot reach real accounts', () => {
+  describe('demo builds use a local-only deterministic session', () => {
     const ORIGINAL_DEMO_MODE = process.env.EXPO_PUBLIC_DEMO_MODE;
 
     afterEach(() => {
@@ -637,7 +645,7 @@ describe('AuthProvider', () => {
       expect(getByTestId('authenticated').props.children).toBe('false');
     });
 
-    it('refuses to verify a WhatsApp OTP in a demo build', async () => {
+    it('accepts the documented WhatsApp demo OTP without reaching the provider', async () => {
       process.env.EXPO_PUBLIC_DEMO_MODE = 'true';
 
       const { getByTestId } = await render(
@@ -651,10 +659,28 @@ describe('AuthProvider', () => {
       await fireEvent.press(getByTestId('whatsapp-login'));
 
       await waitFor(() => expect(mockedVerifyWhatsAppOtp).not.toHaveBeenCalled());
+      await waitFor(() => expect(getByTestId('authenticated').props.children).toBe('true'));
+      expect(getByTestId('name').props.children).toBe('ECC Demo User');
+      expect(getByTestId('email').props.children).toBe('demo@ecc.app');
+    });
+
+    it('rejects a wrong WhatsApp demo OTP without calling the provider', async () => {
+      process.env.EXPO_PUBLIC_DEMO_MODE = 'true';
+
+      const { getByTestId } = await render(
+        <AuthProvider>
+          <AuthProbe />
+        </AuthProvider>
+      );
+
+      await waitFor(() => expect(getByTestId('hydrated').props.children).toBe('true'));
+      await fireEvent.press(getByTestId('whatsapp-invalid-login'));
+
+      await waitFor(() => expect(mockedVerifyWhatsAppOtp).not.toHaveBeenCalled());
       expect(getByTestId('authenticated').props.children).toBe('false');
     });
 
-    it('reports Google as unsupported in a demo build without touching the SDK', async () => {
+    it('simulates Google sign-in without touching the Google SDK or backend', async () => {
       process.env.EXPO_PUBLIC_DEMO_MODE = 'true';
 
       const { getByTestId } = await render(
@@ -667,11 +693,14 @@ describe('AuthProvider', () => {
 
       await fireEvent.press(getByTestId('google-login'));
       await waitFor(() =>
-        expect(getByTestId('google-outcome').props.children).toBe('unsupported')
+        expect(getByTestId('google-outcome').props.children).toBe('success')
       );
 
       expect(mockedSignInWithGoogle).not.toHaveBeenCalled();
       expect(mockedLoginWithGoogleIdToken).not.toHaveBeenCalled();
+      expect(getByTestId('authenticated').props.children).toBe('true');
+      expect(getByTestId('name').props.children).toBe('ECC Demo User');
+      expect(getByTestId('email').props.children).toBe('demo@ecc.app');
     });
 
     it('still allows the local demo email login', async () => {
@@ -691,6 +720,26 @@ describe('AuthProvider', () => {
       // Local-only: no backend call was made, and no account was created.
       expect(mockedLogin).not.toHaveBeenCalled();
       expect(mockedRegister).not.toHaveBeenCalled();
+    });
+
+    it('logs out the local demo session without sending its synthetic token to the backend', async () => {
+      process.env.EXPO_PUBLIC_DEMO_MODE = 'true';
+
+      const { getByTestId } = await render(
+        <AuthProvider>
+          <AuthProbe />
+        </AuthProvider>
+      );
+
+      await waitFor(() => expect(getByTestId('hydrated').props.children).toBe('true'));
+      await fireEvent.press(getByTestId('google-login'));
+      await waitFor(() => expect(getByTestId('authenticated').props.children).toBe('true'));
+
+      await fireEvent.press(getByTestId('logout'));
+
+      await waitFor(() => expect(getByTestId('authenticated').props.children).toBe('false'));
+      expect(mockedLogout).not.toHaveBeenCalled();
+      expect(mockedSignOutFromGoogle).not.toHaveBeenCalled();
     });
   });
 

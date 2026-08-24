@@ -70,6 +70,36 @@ function ProgressProbe() {
 }
 
 describe('series-progress sync architecture', () => {
+  const originalDemoMode = process.env.EXPO_PUBLIC_DEMO_MODE;
+
+  afterEach(() => {
+    if (originalDemoMode === undefined) {
+      delete process.env.EXPO_PUBLIC_DEMO_MODE;
+    } else {
+      process.env.EXPO_PUBLIC_DEMO_MODE = originalDemoMode;
+    }
+  });
+
+  it('keeps progress local in an offline demo without fetching or pushing', async () => {
+    process.env.EXPO_PUBLIC_DEMO_MODE = 'true';
+    mockAuthenticated();
+
+    const { getByTestId } = await render(
+      <SeriesProgressProvider>
+        <ProgressProbe />
+      </SeriesProgressProvider>
+    );
+
+    await waitFor(() => expect(getByTestId('hydrated').props.children).toBe('true'));
+    await act(async () => {
+      getByTestId('record-30').props.onPress();
+    });
+
+    expect(getByTestId('position').props.children).toBe('30');
+    expect(mockedFetchRemoteProgress).not.toHaveBeenCalled();
+    expect(mockedUpsertProgress).not.toHaveBeenCalled();
+  });
+
   it('(a) a single recordProgress call pushes the correct value', async () => {
     mockAuthenticated();
 

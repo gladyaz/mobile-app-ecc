@@ -11,9 +11,11 @@
  *
  * What demo mode turns on, and where:
  * - bundled clips instead of the backend feed (services/videos/video-service.ts)
- * - local login that accepts anything (stores/auth.tsx, services/demo/demo-auth.ts)
+ * - local Google/WhatsApp session simulation (stores/auth.tsx, services/demo/demo-auth.ts)
+ * - persisted local Rewards + entitlement DTO simulation (services/demo/demo-rewards.ts)
  * - ads suppressed (services/ads/ads-config-service.ts)
- * - like/save stay local, sync queue never flushes (stores/video-interactions.tsx)
+ * - like/save/progress stay local, sync queues never flush (stores/*)
+ * - analytics is not queued (services/analytics/analytics-queue.ts)
  */
 export function isDemoMode(): boolean {
   return process.env.EXPO_PUBLIC_DEMO_MODE === 'true';

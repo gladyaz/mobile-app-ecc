@@ -77,6 +77,36 @@ function InteractionsProbe() {
 }
 
 describe('video-interactions sync architecture', () => {
+  const originalDemoMode = process.env.EXPO_PUBLIC_DEMO_MODE;
+
+  afterEach(() => {
+    if (originalDemoMode === undefined) {
+      delete process.env.EXPO_PUBLIC_DEMO_MODE;
+    } else {
+      process.env.EXPO_PUBLIC_DEMO_MODE = originalDemoMode;
+    }
+  });
+
+  it('keeps likes local in an offline demo without reading or pushing interactions', async () => {
+    process.env.EXPO_PUBLIC_DEMO_MODE = 'true';
+    mockAuthenticated();
+
+    const { getByTestId } = await render(
+      <VideoInteractionsProvider>
+        <InteractionsProbe />
+      </VideoInteractionsProvider>
+    );
+
+    await waitFor(() => expect(getByTestId('hydrated').props.children).toBe('true'));
+    await act(async () => {
+      fireEvent.press(getByTestId('toggle-like'));
+    });
+
+    expect(getByTestId('liked').props.children).toBe('true');
+    expect(mockedGetInteractions).not.toHaveBeenCalled();
+    expect(mockedLikeVideo).not.toHaveBeenCalled();
+  });
+
   it('(a) a single toggle pushes the correct direction', async () => {
     mockAuthenticated();
 

@@ -79,8 +79,11 @@ export default function LoginScreen() {
   // exchange a token with. Those entry points are hidden rather than left
   // to fail when someone taps them - the same choice profile.tsx already
   // makes for its backend-only rows.
-  const isBackendAvailable = !isDemoMode();
-  const isGoogleVisible = isBackendAvailable && isGoogleSignInSupported();
+  const isDemoBuild = isDemoMode();
+  const isBackendAvailable = !isDemoBuild;
+  // Demo mode retains the existing provider-button presentation. The store
+  // intercepts its press before either provider SDK/network path can run.
+  const isGoogleVisible = isDemoBuild || (isBackendAvailable && isGoogleSignInSupported());
   const isGoogleReady = isGoogleSignInConfigured();
 
   const trimmedEmail = email.trim();
@@ -252,7 +255,7 @@ export default function LoginScreen() {
 
           <Text style={styles.hint}>{t('login.hint')}</Text>
 
-          {isBackendAvailable ? (
+          {isBackendAvailable || isDemoBuild ? (
             <>
               <AuthDivider label={t('login.orContinueWith')} />
 
@@ -272,7 +275,7 @@ export default function LoginScreen() {
                       no Google client IDs: the button stays pressable so the
                       failure is reproducible, but the reason is stated up
                       front instead of after a mysterious dead tap. */}
-                  {__DEV__ && !isGoogleReady ? (
+                  {!isDemoBuild && __DEV__ && !isGoogleReady ? (
                     <Text style={styles.devHint} testID="login-google-config-hint">
                       {t('login.googleDevHint')}
                     </Text>

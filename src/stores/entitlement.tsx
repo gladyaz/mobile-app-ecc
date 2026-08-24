@@ -9,6 +9,8 @@ import {
 } from 'react';
 
 import { getMyEntitlement } from '@/services/entitlement/entitlement-service';
+import { getDemoEntitlement } from '@/services/demo/demo-rewards';
+import { isDemoMode } from '@/services/demo/demo-mode';
 import { useAuth } from '@/stores/auth';
 
 type EntitlementContextValue = {
@@ -28,6 +30,7 @@ const EntitlementContext = createContext<EntitlementContextValue | null>(null);
 
 type FetchedStatus = {
   readonly userId: string;
+  readonly sessionVersion: number;
   readonly isPremium: boolean;
 };
 
@@ -55,10 +58,23 @@ type FetchedStatus = {
  * client believes.
  */
 function keepKnownOrFailSafe(
-  targetUserId: string
+  targetUserId: string,
+  targetSessionVersion: number
 ): (current: FetchedStatus | null) => FetchedStatus {
   return (current) =>
-    current?.userId === targetUserId ? current : { userId: targetUserId, isPremium: false };
+    current?.userId === targetUserId && current.sessionVersion === targetSessionVersion
+      ? current
+      : { userId: targetUserId, sessionVersion: targetSessionVersion, isPremium: false };
+}
+
+/**
+ * Preserves the production service's authority while letting the explicitly
+ * offline build re-read the local entitlement created by a demo redemption.
+ * The return shape is the same in both cases, so the provider's ownership,
+ * identity isolation and fail-closed behaviour below remain unchanged.
+ */
+function fetchEntitlementStatus() {
+  return isDemoMode() ? getDemoEntitlement() : getMyEntitlement();
 }
 
 /**
@@ -80,7 +96,7 @@ function keepKnownOrFailSafe(
  * that gap structurally impossible instead of timing-dependent.
  */
 export function EntitlementProvider({ children }: PropsWithChildren) {
-  const { isAuthenticated, isHydrated: isAuthHydrated, user } = useAuth();
+  const { isAuthenticated, isHydrated: isAuthHydrated, sessionVersion, user } = useAuth();
   const [lastFetchedStatus, setLastFetchedStatus] = useState<FetchedStatus | null>(null);
 
   // The fetch runs as an inline, immediately-invoked async function
@@ -96,23 +112,28 @@ export function EntitlementProvider({ children }: PropsWithChildren) {
     }
 
     const targetUserId = user.id;
+    const targetSessionVersion = sessionVersion;
 
     (async () => {
       try {
-        const status = await getMyEntitlement();
-        setLastFetchedStatus({ userId: targetUserId, isPremium: status.isPremium });
+        const status = await fetchEntitlementStatus();
+        setLastFetchedStatus({
+          userId: targetUserId,
+          sessionVersion: targetSessionVersion,
+          isPremium: status.isPremium,
+        });
       } catch {
         // Fail safe to "not premium" on any error (network, 401, etc.) —
         // never treat a failed fetch as evidence of entitlement. See
         // `keepKnownOrFailSafe` for why this is a fall-back rather than an
         // overwrite: there is a difference between "we have never had an
         // answer for this user" and "we have one and this refresh failed".
-        setLastFetchedStatus(keepKnownOrFailSafe(targetUserId));
+        setLastFetchedStatus(keepKnownOrFailSafe(targetUserId, targetSessionVersion));
       }
     })();
     // Re-run whenever the authenticated identity changes (login, logout,
     // account switch), not just on mount.
-  }, [isAuthHydrated, isAuthenticated, user]);
+  }, [isAuthHydrated, isAuthenticated, sessionVersion, user]);
 
   const fetchStatus = useCallback(async () => {
     if (!isAuthenticated || !user) {
@@ -120,17 +141,25 @@ export function EntitlementProvider({ children }: PropsWithChildren) {
     }
 
     const targetUserId = user.id;
+    const targetSessionVersion = sessionVersion;
 
     try {
-      const status = await getMyEntitlement();
-      setLastFetchedStatus({ userId: targetUserId, isPremium: status.isPremium });
+      const status = await fetchEntitlementStatus();
+      setLastFetchedStatus({
+        userId: targetUserId,
+        sessionVersion: targetSessionVersion,
+        isPremium: status.isPremium,
+      });
     } catch {
-      setLastFetchedStatus(keepKnownOrFailSafe(targetUserId));
+      setLastFetchedStatus(keepKnownOrFailSafe(targetUserId, targetSessionVersion));
     }
-  }, [isAuthenticated, user]);
+  }, [isAuthenticated, sessionVersion, user]);
 
   const isPremium =
-    isAuthenticated && user && lastFetchedStatus?.userId === user.id
+    isAuthenticated &&
+    user &&
+    lastFetchedStatus?.userId === user.id &&
+    lastFetchedStatus.sessionVersion === sessionVersion
       ? lastFetchedStatus.isPremium
       : false;
 

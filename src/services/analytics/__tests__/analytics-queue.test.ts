@@ -29,6 +29,26 @@ afterEach(() => {
 });
 
 describe('analytics-queue', () => {
+  const originalDemoMode = process.env.EXPO_PUBLIC_DEMO_MODE;
+
+  afterEach(() => {
+    if (originalDemoMode === undefined) {
+      delete process.env.EXPO_PUBLIC_DEMO_MODE;
+    } else {
+      process.env.EXPO_PUBLIC_DEMO_MODE = originalDemoMode;
+    }
+  });
+
+  it('does not buffer or post analytics from an offline demo session', async () => {
+    process.env.EXPO_PUBLIC_DEMO_MODE = 'true';
+
+    trackEvent('video_play');
+    await flushAnalyticsQueue();
+    jest.advanceTimersByTime(60_000);
+
+    expect(mockedPostEvents).not.toHaveBeenCalled();
+  });
+
   it('drops events silently while logged out and never calls the backend', async () => {
     mockedGetTokens.mockReturnValue(null);
 

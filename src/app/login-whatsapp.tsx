@@ -14,6 +14,8 @@ import { WhatsAppPhoneStep } from '@/features/auth/whatsapp-phone-step';
 import { ApiError } from '@/services/api/client';
 import { maskPhoneNumber, normalizePhoneNumber } from '@/services/auth/phone-number';
 import { startWhatsAppOtp } from '@/services/auth/provider-auth-service';
+import { buildDemoOtpChallenge, DEMO_WHATSAPP_OTP } from '@/services/demo/demo-auth';
+import { isDemoMode } from '@/services/demo/demo-mode';
 import { useAuth } from '@/stores/auth';
 import { useTranslation } from '@/stores/language';
 import { useToast } from '@/stores/toast';
@@ -42,8 +44,9 @@ type SendCodeResult =
  * the only thing that distinguishes a registered number is whether the
  * final verify returns a session, which requires possession of the code.
  *
- * Nothing here hardcodes a code, in any build. The only way past the verify
- * step is a code the backend actually sent over WhatsApp.
+ * Production never hardcodes a code: the only production path verifies the
+ * one sent by WhatsApp. The explicitly gated offline demo uses the local
+ * code from `services/demo/demo-auth.ts`, without contacting a provider.
  */
 export default function WhatsAppLoginScreen() {
   const { t } = useTranslation();
@@ -118,7 +121,9 @@ export default function WhatsAppLoginScreen() {
   const requestCode = useCallback(
     async (e164: string): Promise<SendCodeResult> => {
       try {
-        const nextChallenge = await startWhatsAppOtp(e164);
+        const nextChallenge = isDemoMode()
+          ? buildDemoOtpChallenge()
+          : await startWhatsAppOtp(e164);
         setChallenge(nextChallenge);
         setPhoneE164(e164);
         startResendCountdown(nextChallenge.resendAvailableInSeconds);
@@ -231,7 +236,13 @@ export default function WhatsAppLoginScreen() {
           backAccessibilityLabel={t('common.back')}
           backTestID="whatsapp-back"
           onBack={handleBack}
-          subtitle={challenge ? undefined : t('whatsapp.phoneSubtitle')}
+          subtitle={
+            challenge
+              ? undefined
+              : isDemoMode()
+                ? t('whatsapp.demoPhoneSubtitle')
+                : t('whatsapp.phoneSubtitle')
+          }
           title={t('whatsapp.title')}
         />
 
@@ -240,6 +251,7 @@ export default function WhatsAppLoginScreen() {
             <WhatsAppOtpStep
               canResend={canResend}
               code={code}
+              demoOtpCode={isDemoMode() ? DEMO_WHATSAPP_OTP : undefined}
               fieldError={codeFieldError}
               formError={formError}
               isResending={isResending}

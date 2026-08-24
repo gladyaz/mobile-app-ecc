@@ -1,3 +1,5 @@
+import AsyncStorage from '@react-native-async-storage/async-storage';
+
 import { request } from '@/services/api/client';
 import { createRedemptionIdempotencyKey } from '@/services/rewards/idempotency-key';
 import {
@@ -36,9 +38,32 @@ jest.mock('@/services/api/client', () => ({
 }));
 
 const mockRequest = request as jest.MockedFunction<typeof request>;
+const ORIGINAL_DEMO_MODE = process.env.EXPO_PUBLIC_DEMO_MODE;
 
-beforeEach(() => {
+beforeEach(async () => {
+  await AsyncStorage.clear();
   mockRequest.mockResolvedValue({} as never);
+});
+
+afterEach(() => {
+  if (ORIGINAL_DEMO_MODE === undefined) {
+    delete process.env.EXPO_PUBLIC_DEMO_MODE;
+  } else {
+    process.env.EXPO_PUBLIC_DEMO_MODE = ORIGINAL_DEMO_MODE;
+  }
+  jest.clearAllMocks();
+});
+
+describe('rewards service - offline demo selection', () => {
+  it('uses the local DTO adapter and makes no API request when demo mode is explicit', async () => {
+    process.env.EXPO_PUBLIC_DEMO_MODE = 'true';
+
+    const [snapshot, ledger] = await Promise.all([fetchRewardsSnapshot(), fetchRewardsLedger()]);
+
+    expect(snapshot.wallet.balancePoints).toBe(1_000);
+    expect(ledger.entries).toHaveLength(1);
+    expect(mockRequest).not.toHaveBeenCalled();
+  });
 });
 
 describe('rewards service - routes and auth', () => {

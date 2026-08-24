@@ -11,6 +11,7 @@ import {
 } from 'react';
 
 import { getProgress as fetchRemoteProgress, upsertProgress } from '@/services/progress/progress-service';
+import { isDemoMode } from '@/services/demo/demo-mode';
 import { getItem, removeItem, setItem, STORAGE_KEYS } from '@/services/storage/local-storage';
 import { useAuth } from '@/stores/auth';
 import type { UserSeriesProgress } from '@/types/progress';
@@ -357,6 +358,13 @@ export function SeriesProgressProvider({ children }: PropsWithChildren) {
   );
 
   const drainQueue = useCallback(() => {
+    // A demo identity is local-only. Progress remains persisted under that
+    // identity for resume UX, but no synthetic session may start a backend
+    // sync loop or even schedule a retry.
+    if (isDemoMode()) {
+      return;
+    }
+
     if (isDrainingRef.current) {
       return;
     }
@@ -482,6 +490,7 @@ export function SeriesProgressProvider({ children }: PropsWithChildren) {
       !isHydrated ||
       !isAuthHydrated ||
       !isAuthenticated ||
+      isDemoMode() ||
       hasSynced ||
       hasMergeStartedRef.current
     ) {
@@ -592,6 +601,10 @@ export function SeriesProgressProvider({ children }: PropsWithChildren) {
 
   const enqueueCommand = useCallback(
     (command: ProgressSyncCommand) => {
+      if (isDemoMode()) {
+        return;
+      }
+
       queueRef.current = [...queueRef.current, command];
       void persistProgressQueue(
         withIdentitySuffix(SERIES_PROGRESS_QUEUE_STORAGE_KEY, identityKey),

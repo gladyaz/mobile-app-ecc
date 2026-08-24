@@ -3,6 +3,7 @@ import {
   getTokens,
   setTokensAndNotify,
 } from '@/services/auth/token-store';
+import { isDemoMode } from '@/services/demo/demo-mode';
 import type { AuthResponse } from '@/types/auth';
 
 const HTTP_NO_CONTENT = 204;
@@ -178,6 +179,18 @@ export async function request<TResponse>(
   config?: RequestConfig,
   isRetry = false
 ): Promise<TResponse> {
+  // This is an intentional final transport boundary for the internal APK.
+  // Individual feature adapters (auth, rewards, progress, interactions)
+  // choose their local implementations, but a future call site must not be
+  // able to accidentally restore backend/LAN egress in a demo build.
+  if (isDemoMode()) {
+    throw new ApiError(
+      0,
+      'DEMO_MODE_NETWORK_DISABLED',
+      'Network requests are disabled in an offline demo build.'
+    );
+  }
+
   const requiresAuth = config?.requiresAuth ?? false;
   const baseUrl = getBaseUrl();
 

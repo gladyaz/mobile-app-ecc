@@ -32,6 +32,7 @@ jest.mock('@/stores/toast', () => ({
 jest.mock('@/services/auth/provider-auth-service');
 
 const mockedStartWhatsAppOtp = startWhatsAppOtp as jest.MockedFunction<typeof startWhatsAppOtp>;
+const ORIGINAL_DEMO_MODE = process.env.EXPO_PUBLIC_DEMO_MODE;
 
 function buildChallenge(overrides?: Partial<OtpChallenge>): OtpChallenge {
   // No challenge id: the canonical contract makes the PHONE NUMBER the
@@ -44,9 +45,18 @@ function buildChallenge(overrides?: Partial<OtpChallenge>): OtpChallenge {
 }
 
 beforeEach(() => {
+  delete process.env.EXPO_PUBLIC_DEMO_MODE;
   jest.clearAllMocks();
   mockedStartWhatsAppOtp.mockResolvedValue(buildChallenge());
   mockLoginWithWhatsApp.mockResolvedValue(undefined);
+});
+
+afterAll(() => {
+  if (ORIGINAL_DEMO_MODE === undefined) {
+    delete process.env.EXPO_PUBLIC_DEMO_MODE;
+  } else {
+    process.env.EXPO_PUBLIC_DEMO_MODE = ORIGINAL_DEMO_MODE;
+  }
 });
 
 async function reachOtpStep(national = '81234567890') {
@@ -60,6 +70,22 @@ async function reachOtpStep(national = '81234567890') {
 }
 
 describe('WhatsApp phone step', () => {
+  it('shows the fixed OTP hint only in the offline demo flow', async () => {
+    process.env.EXPO_PUBLIC_DEMO_MODE = 'true';
+
+    const screen = await render(<WhatsAppLoginScreen />);
+    expect(screen.getByText('Mode demo internal: lanjutkan dengan nomor WhatsApp apa saja.')).toBeTruthy();
+
+    await fireEvent.changeText(screen.getByTestId('whatsapp-phone-input'), '81234567890');
+    await fireEvent.press(screen.getByTestId('whatsapp-send-code'));
+    await waitFor(() => expect(screen.getByTestId('whatsapp-otp-input')).toBeTruthy());
+
+    expect(screen.getByTestId('whatsapp-demo-otp-hint')).toHaveTextContent(
+      'Mode demo internal: gunakan kode 123456.'
+    );
+    expect(mockedStartWhatsAppOtp).not.toHaveBeenCalled();
+  });
+
   it('exposes the stable identifiers automation depends on', async () => {
     const { getByTestId } = await render(<WhatsAppLoginScreen />);
 

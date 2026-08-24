@@ -392,6 +392,7 @@ const id = {
 
   'whatsapp.title': 'Masuk dengan WhatsApp',
   'whatsapp.phoneSubtitle': 'Kami kirim kode verifikasi ke WhatsApp kamu.',
+  'whatsapp.demoPhoneSubtitle': 'Mode demo internal: lanjutkan dengan nomor WhatsApp apa saja.',
   'whatsapp.phoneLabel': 'Nomor WhatsApp',
   'whatsapp.phonePlaceholder': '812 3456 7890',
   'whatsapp.phoneHint': 'Contoh: 0812 3456 7890',
@@ -402,6 +403,7 @@ const id = {
   'whatsapp.sendFailed': 'Kode gagal dikirim. Periksa koneksi kamu dan coba lagi.',
   'whatsapp.tooManyRequests': 'Terlalu banyak permintaan. Tunggu sebentar sebelum mencoba lagi.',
   'whatsapp.otpSubtitle': 'Masukkan 6 digit kode yang kami kirim ke {phone}.',
+  'whatsapp.demoOtpHint': 'Mode demo internal: gunakan kode {code}.',
   'whatsapp.otpLabel': 'Kode Verifikasi',
   'whatsapp.otpPlaceholder': '123456',
   'whatsapp.otpRequired': 'Kode wajib diisi',
@@ -776,6 +778,7 @@ const en: Copy = {
 
   'whatsapp.title': 'Sign in with WhatsApp',
   'whatsapp.phoneSubtitle': 'We will send a verification code to your WhatsApp.',
+  'whatsapp.demoPhoneSubtitle': 'Internal demo mode: continue with any WhatsApp number.',
   'whatsapp.phoneLabel': 'WhatsApp number',
   'whatsapp.phonePlaceholder': '812 3456 7890',
   'whatsapp.phoneHint': 'Example: 0812 3456 7890',
@@ -786,6 +789,7 @@ const en: Copy = {
   'whatsapp.sendFailed': 'Could not send the code. Check your connection and try again.',
   'whatsapp.tooManyRequests': 'Too many requests. Wait a moment before trying again.',
   'whatsapp.otpSubtitle': 'Enter the 6-digit code we sent to {phone}.',
+  'whatsapp.demoOtpHint': 'Internal demo mode: use code {code}.',
   'whatsapp.otpLabel': 'Verification code',
   'whatsapp.otpPlaceholder': '123456',
   'whatsapp.otpRequired': 'The code is required',
@@ -1154,6 +1158,7 @@ const zh: Copy = {
 
   'whatsapp.title': '使用 WhatsApp 登录',
   'whatsapp.phoneSubtitle': '我们会把验证码发送到你的 WhatsApp。',
+  'whatsapp.demoPhoneSubtitle': '内部演示模式：可使用任意 WhatsApp 号码继续。',
   'whatsapp.phoneLabel': 'WhatsApp 号码',
   'whatsapp.phonePlaceholder': '812 3456 7890',
   'whatsapp.phoneHint': '示例：0812 3456 7890',
@@ -1164,6 +1169,7 @@ const zh: Copy = {
   'whatsapp.sendFailed': '验证码发送失败，请检查网络后重试。',
   'whatsapp.tooManyRequests': '请求过于频繁，请稍后再试。',
   'whatsapp.otpSubtitle': '请输入我们发送到 {phone} 的 6 位验证码。',
+  'whatsapp.demoOtpHint': '内部演示模式：请输入验证码 {code}。',
   'whatsapp.otpLabel': '验证码',
   'whatsapp.otpPlaceholder': '123456',
   'whatsapp.otpRequired': '请填写验证码',

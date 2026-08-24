@@ -391,6 +391,10 @@ export function VideoInteractionsProvider({ children }: PropsWithChildren) {
   );
 
   const drainQueue = useCallback(() => {
+    if (isDemoMode()) {
+      return;
+    }
+
     if (isDrainingRef.current) {
       return;
     }
@@ -523,6 +527,7 @@ export function VideoInteractionsProvider({ children }: PropsWithChildren) {
       !isHydrated ||
       !isAuthHydrated ||
       !isAuthenticated ||
+      isDemoMode() ||
       hasSynced ||
       hasMergeStartedRef.current
     ) {
@@ -649,6 +654,10 @@ export function VideoInteractionsProvider({ children }: PropsWithChildren) {
 
   const enqueueCommand = useCallback(
     (command: InteractionSyncCommand) => {
+      if (isDemoMode()) {
+        return;
+      }
+
       queueRef.current = [...queueRef.current, command];
       void persistInteractionQueue(
         withIdentitySuffix(VIDEO_INTERACTIONS_QUEUE_STORAGE_KEY, identityKey),

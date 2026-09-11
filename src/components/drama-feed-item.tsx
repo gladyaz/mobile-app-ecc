@@ -54,6 +54,7 @@ import {
   attachWebHlsEngine,
   canPlayHlsInThisRuntime,
 } from '@/services/videos/web-hls';
+import { consumeWarmedPlaybackAuthorization } from '@/services/playback/playback-warmup-cache';
 import { getPlaybackAuthorization, resolvePlaybackSource } from '@/services/videos/video-service';
 import { useAdsStore } from '@/stores/ads-store';
 import { useEntitlement } from '@/stores/entitlement';
@@ -905,7 +906,15 @@ export function DramaFeedItem({
     isPlaybackAuthRequestInFlightRef.current = true;
 
     try {
-      const authorization = await getPlaybackAuthorization(video.id);
+      // Startup preload flow: the gate (`hooks/use-app-startup.ts`) may have
+      // already resolved and cached THIS video's authorization before this
+      // component ever mounted, for exactly the "very first activation"
+      // shape this whole codepath is reached through. A hit skips the
+      // network round trip entirely; a miss (a different video, no warmup,
+      // or the cache already consumed/expired) falls through to the exact
+      // same fetch as before this addition existed.
+      const authorization =
+        consumeWarmedPlaybackAuthorization(video.id) ?? (await getPlaybackAuthorization(video.id));
 
       // Drop the response if a newer request has since been issued for
       // this item, or if the item is no longer the active one - either

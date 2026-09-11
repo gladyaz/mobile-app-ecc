@@ -1,11 +1,25 @@
 import { Image } from 'expo-image';
+import { useEffect } from 'react';
 import { StyleSheet, View } from 'react-native';
 import Animated, { Keyframe, Easing } from 'react-native-reanimated';
 
 import classes from './animated-icon.module.css';
 const DURATION = 300;
 
-export function AnimatedSplashOverlay() {
+type AnimatedSplashOverlayProps = {
+  /** See the native `animated-icon.tsx` for the full contract. There is no
+   * native splash or brand-transition animation on web, so this fires
+   * immediately on mount instead of after a keyframe completes - the
+   * startup gate must still learn "the overlay stage is done" exactly once,
+   * on every platform. */
+  onHidden?: () => void;
+};
+
+export function AnimatedSplashOverlay({ onHidden }: AnimatedSplashOverlayProps = {}) {
+  useEffect(() => {
+    onHidden?.();
+  }, [onHidden]);
+
   return null;
 }
 

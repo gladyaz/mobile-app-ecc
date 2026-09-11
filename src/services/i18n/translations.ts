@@ -25,6 +25,9 @@ const id = {
   'common.retry': 'Coba Lagi',
   'common.back': 'Kembali',
 
+  'startup.preparing': 'Menyiapkan tontonan...',
+  'startup.preparingA11y': 'Menyiapkan aplikasi',
+
   'notFound.title': 'Halaman tidak ditemukan',
   'notFound.body': 'Tautan yang kamu buka tidak tersedia di aplikasi ini.',
   'notFound.action': 'Kembali ke Home',
@@ -559,6 +562,9 @@ const en: Copy = {
   'common.retry': 'Retry',
   'common.back': 'Back',
 
+  'startup.preparing': 'Getting your feed ready...',
+  'startup.preparingA11y': 'Preparing the app',
+
   'notFound.title': 'Page not found',
   'notFound.body': 'The link you opened is not available in this app.',
   'notFound.action': 'Back to Home',
@@ -1021,6 +1027,9 @@ const en: Copy = {
 const zh: Copy = {
   'common.retry': '重试',
   'common.back': '返回',
+
+  'startup.preparing': '正在准备内容...',
+  'startup.preparingA11y': '正在准备应用',
 
   'notFound.title': '页面不存在',
   'notFound.body': '你打开的链接在本应用中不可用。',

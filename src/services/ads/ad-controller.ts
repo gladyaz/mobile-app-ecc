@@ -6,7 +6,7 @@ import { useAdsStore } from '@/stores/ads-store';
 /**
  * Slice 15A-S1: module-level functions only, deliberately - no hooks, no
  * component. `onVideoTransition()` is called directly from
- * `(tabs)/index.tsx`'s `handleViewableItemsChanged`, whose own dependency
+ * `(tabs)/index.tsx`'s `handleAnalyticsViewableItemsChanged`, whose own dependency
  * array must stay `[]` (see that file's comments); a plain module import
  * adds no dependency, matching the existing `trackEvent` precedent.
  *

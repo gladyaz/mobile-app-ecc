@@ -1,4 +1,3 @@
-import { useBottomTabBarHeight } from 'expo-router/js-tabs';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
 import { FeedBottomGap } from '@/constants/theme';
@@ -29,9 +28,20 @@ export type FeedBottomAnchor = {
  * there to consume it: a hidden tab bar reports a height of 0, and the screen
  * then extends to the physical bottom edge, underneath the iOS home indicator
  * and the Android gesture area.
+ *
+ * PHASE 9 (physical QA, 2026-09-16): `tabBarHeight` is a plain NUMBER
+ * parameter, not a `useBottomTabBarHeight()` call inside this hook. Physical
+ * measurement found every mounted `DramaFeedItem` re-rendering in lockstep
+ * every ~700-900ms, traced to `BottomTabBarHeightContext` (expo-router's) -
+ * Context propagation reaches every consumer regardless of `memo`'s prop
+ * comparison, so calling the Context hook HERE would defeat PERF-1's whole
+ * fanout fix for every mounted cell, continuously. `(tabs)/index.tsx` now
+ * calls `useBottomTabBarHeight()` exactly ONCE and passes the resulting
+ * number down as an ordinary prop - a primitive, so `memo` can once again
+ * bail correctly whenever the actual height hasn't changed. See that file's
+ * own comment for the full rationale.
  */
-export function useFeedBottomAnchor(): FeedBottomAnchor {
-  const tabBarHeight = useBottomTabBarHeight();
+export function useFeedBottomAnchor(tabBarHeight: number): FeedBottomAnchor {
   const insets = useSafeAreaInsets();
 
   const floor = tabBarHeight > 0 ? 0 : insets.bottom;

@@ -3,8 +3,16 @@ import { useEvent } from 'expo';
 import { router } from 'expo-router';
 import * as ScreenOrientation from 'expo-screen-orientation';
 import { SymbolView } from 'expo-symbols';
-import { useVideoPlayer, VideoView } from 'expo-video';
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { useVideoPlayer, VideoView, type VideoPlayer } from 'expo-video';
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  useSyncExternalStore,
+} from 'react';
 import {
   ActivityIndicator,
   Platform,
@@ -32,10 +40,27 @@ import {
   reportPlayingState,
   reportVideoTrack,
 } from '@/services/debug/playback-invariant';
+import { rpqa } from '@/services/debug/playback-timeline';
+import {
+  feedPlaybackDesiredOwner,
+  isFeedHandoffCurrent,
+  registerFeedPlaybackController,
+  subscribeFeedPlaybackDesiredOwner,
+} from '@/services/playback/feed-playback-handoff';
 import {
   acquirePlaybackOwnership,
   releasePlaybackOwnership,
 } from '@/services/playback/playback-ownership';
+import {
+  feedSourceRankFor,
+  isFeedSourceAllowed,
+  subscribeFeedSourceWindow,
+} from '@/services/playback/feed-source-window';
+import {
+  getPreparedAuthorization,
+  publishPreparedAuthorization,
+  subscribePreparedAuthorization,
+} from '@/services/playback/video-preparation-registry';
 import { useTranslation } from '@/stores/language';
 import {
   AUTO_PLAYBACK_QUALITY,
@@ -65,6 +90,58 @@ import type { Video } from '@/types/video';
 // How often the player emits a timeUpdate event, used to drive the
 // bottom playback-progress bar - a throttle, not per-frame.
 const TIME_UPDATE_INTERVAL_SECONDS = 0.25;
+
+/**
+ * HLS-STARTUP-1 (physical QA, 2026-09-15). Forward-buffer targets, in
+ * seconds, pushed to `player.bufferOptions` (the only buffer API expo-video
+ * 57.0.2 exposes; on Android it sets Media3's min AND max buffer to this one
+ * value, so a player stops loading exactly here and resumes below it).
+ *
+ * Measured before this change: expo-video never applies its own defaults at
+ * construction, so every player ran Media3's `DefaultLoadControl` defaults -
+ * a 50 s forward buffer for the ACTIVE player, for BOTH prepared neighbours,
+ * and for the paused OUTGOING player, all at the 720p rung (3.57 Mbps peak).
+ * The production HLS chain itself is fast (master/variant/init/first 4 s
+ * segment all CF cache hits, ~0.4-0.7 s end to end), yet
+ * SOURCE_ASSIGNED -> READY_TO_PLAY ran ~2 s quiet and 3.5-11 s under scroll:
+ * three or four 50 s fills sharing one phone Wi-Fi radio starve the one
+ * fetch that matters, the incoming item's first segment.
+ *
+ * FOCUSED is 20 s - five 4 s segments (3-7 MB at this ladder), the value
+ * expo-video itself documents as its Android default. Measured with Media3's
+ * 50 s kept for the focused player: the device pulled 32.6 MB in the 40 s
+ * after a cold start on a 20-25 Mbps radio, and at a 2 s swipe cadence the
+ * focused fill never finishes before the next swipe, so it saturated the
+ * radio for the entire life of every preparation. PREPARED is two 4 s
+ * segments: enough for READY (1 s buffered), the first frame, and a full
+ * segment of runway when the handoff raises it to FOCUSED and loading
+ * resumes.
+ */
+const FOCUSED_FORWARD_BUFFER_SECONDS = 20;
+const PREPARED_FORWARD_BUFFER_SECONDS = 8;
+// Media3's `DEFAULT_BUFFER_FOR_PLAYBACK_MS` - the buffered duration READY
+// requires. Restated explicitly because expo-video applies the same value to
+// its after-rebuffer threshold (Media3's default there is 2 s), which is the
+// one behavioural difference from an untouched player.
+const BUFFER_FOR_PLAYBACK_SECONDS = 1;
+const FOCUSED_BUFFER_OPTIONS = {
+  preferredForwardBufferDuration: FOCUSED_FORWARD_BUFFER_SECONDS,
+  minBufferForPlayback: BUFFER_FOR_PLAYBACK_SECONDS,
+} as const;
+const PREPARED_BUFFER_OPTIONS = {
+  preferredForwardBufferDuration: PREPARED_FORWARD_BUFFER_SECONDS,
+  minBufferForPlayback: BUFFER_FOR_PLAYBACK_SECONDS,
+} as const;
+
+/** A native shared-object property write (`applyBufferOptions` +
+ *  `updateAllocator` on the live load control): in place, no
+ *  reconstruction, no seek, nothing already buffered discarded. */
+function applyForwardBufferTarget(
+  target: VideoPlayer,
+  options: typeof FOCUSED_BUFFER_OPTIONS | typeof PREPARED_BUFFER_OPTIONS
+): void {
+  target.bufferOptions = options;
+}
 
 
 // How far two fingers have to spread (or close) before clear display toggles.
@@ -436,6 +513,55 @@ type DramaFeedItemProps = {
     nextIsClearDisplay: boolean,
     origin?: ClearDisplayOrigin
   ) => void;
+  /**
+   * VISUAL-1: this episode's SERIES cover art.
+   *
+   * The per-episode `video.thumbnailUrl` is empty for every row production
+   * serves, so without this a feed card had nothing real to show and fell back
+   * to a branded surface. The series cover is real, backend-owned artwork that
+   * already exists on `GET /series`; Home joins it once by `seriesId`.
+   * Presigned and expiring, which is exactly why it is one CANDIDATE in the
+   * ordered chain below rather than a replacement for it.
+   */
+  readonly seriesCoverUrl?: string;
+  /**
+   * REAL-FRAME-PRELOAD (product correction, 2026-09-15): whether this item may
+   * EVER show a poster/cover/branded-fallback overlay before a real frame is
+   * ready. Defaults to `true` - every existing test, and any future non-feed
+   * consumer, keeps today's poster-then-video behavior unchanged.
+   *
+   * The Home feed passes `false`. The product target is TikTok/Reels-style
+   * continuous video: the incoming item's own decoded VIDEO FRAME - not
+   * artwork standing in for it - is what the viewer sees while it is still
+   * off screen preparing. VISUAL-1's "hold the poster until first-frame" fix
+   * was manually verified STILL visible during ordinary swiping, because the
+   * real failure mode is a READINESS miss, not a missing cover image - and a
+   * poster papering over a miss just hides the thing that needs fixing (see
+   * `use-next-item-preparation.ts`, which this round moved onto the
+   * imperative desired-owner signal for exactly that reason).
+   *
+   * With this `false`, an item that has not yet rendered a real frame shows
+   * NOTHING above the `VideoView` - which is deliberately not "no worse than
+   * before": a genuine miss now reads as a black surface rather than a
+   * comfortable-looking cover, on purpose, so a readiness regression stays
+   * visible instead of being quietly absorbed by artwork.
+   */
+  readonly showPosterOverlay?: boolean;
+  /**
+   * PHASE 9 (physical QA, 2026-09-16): the tab bar's height, read ONCE by
+   * `(tabs)/index.tsx` via `useBottomTabBarHeight()` and passed down as a
+   * plain number - never called as a hook inside this component. See
+   * `use-feed-bottom-anchor.ts`'s own doc comment for why: that Context
+   * re-renders every subscriber roughly every 700-900ms regardless of
+   * `memo`, and a primitive prop is what lets `memo` bail again.
+   *
+   * Defaults to 56 - an arbitrary but POSITIVE placeholder - purely so a
+   * caller that omits it (every existing test, and any future non-feed
+   * consumer) reproduces the same "a visible bar is present" anchor shape as
+   * before this prop existed; only its sign (positive vs. zero) affects the
+   * computed anchor, per `useFeedBottomAnchor`.
+   */
+  readonly tabBarHeight?: number;
 };
 
 export function formatLikeCount(likeCount: number) {
@@ -465,7 +591,59 @@ export function DramaFeedItem({
   onRecordProgress,
   isClearDisplay = false,
   onToggleClearDisplay,
+  seriesCoverUrl,
+  showPosterOverlay = true,
+  tabBarHeight = 56,
 }: DramaFeedItemProps) {
+  // [RPQA] PERF-1 render fanout counter. Deliberately logs only prop NAMES,
+  // never values - it exists to answer "which cells re-rendered, and what
+  // actually changed for them", and the name is the whole answer.
+  //
+  // An effect with NO dependency array (so it runs after every render) rather
+  // than a render-body diff: writing a ref during render is forbidden here
+  // (`react-hooks/refs`), and an effect cannot itself cause the re-render it
+  // is measuring.
+  const renderCountRef = useRef(0);
+  const previousPropsRef = useRef<Record<string, unknown> | null>(null);
+
+  useEffect(() => {
+    const current: Record<string, unknown> = {
+      video,
+      height,
+      isActive,
+      isScreenFocused,
+      isLiked,
+      isSaved,
+      isMuted,
+      likeCount,
+      nextEpisode,
+      firstFreeEpisodeInSeries,
+      resumePositionSeconds,
+      onShare,
+      onToggleLike,
+      onToggleSave,
+      onToggleMute,
+      onRecordProgress,
+      isClearDisplay,
+      onToggleClearDisplay,
+    };
+    const previous = previousPropsRef.current;
+
+    renderCountRef.current += 1;
+    previousPropsRef.current = current;
+
+    rpqa('ITEM_RENDER', {
+      videoId: video.id,
+      renderCount: renderCountRef.current,
+      changed:
+        previous === null
+          ? 'MOUNT'
+          : Object.keys(current)
+              .filter((key) => !Object.is(current[key], previous[key]))
+              .join('+') || 'NOTHING',
+    });
+  });
+
   // Spread of the two fingers when the pinch began. Zeroed once a pinch has
   // fired so one gesture toggles clear display exactly once, however far the
   // fingers keep travelling.
@@ -498,7 +676,7 @@ export function DramaFeedItem({
   const { width: windowWidth } = useWindowDimensions();
   const isWideLayout = windowWidth >= WIDE_LAYOUT_BREAKPOINT;
   // Single source of truth for everything pinned to the bottom of the item.
-  const { overlayBottom, progressBottom } = useFeedBottomAnchor();
+  const { overlayBottom, progressBottom } = useFeedBottomAnchor(tabBarHeight);
   // Top anchor for the upper-left title block and the next-episode control -
   // inset-aware so neither collides with the status bar/notch.
   const insets = useSafeAreaInsets();
@@ -564,6 +742,22 @@ export function DramaFeedItem({
   // that appears to have done nothing. Cleared as soon as that request lands
   // either way, so it can never hold the reconnecting state open on its own.
   const [isManualRetryPending, setIsManualRetryPending] = useState(false);
+  /**
+   * STINT-scoped twin of `hasStartedPlaying` (declared further down, and
+   * deliberately lifetime-scoped so the poster can never flicker back
+   * mid-session): "has THIS player rendered a frame since THIS activation".
+   * Declared up here, beside the other stint-scoped recovery flags, because
+   * the deactivation reset block just below must be able to clear it.
+   *
+   * The stall arm of recovery needs this one, not the lifetime flag. It
+   * exists to tell an INTERRUPTION of running playback apart from a cold load
+   * that the poster already explains - and once an item can be pre-sourced
+   * and briefly played while merely being swiped through, the lifetime flag
+   * answers the wrong question and arms a 2.5s "reconnecting" clock on a
+   * perfectly healthy re-entry. That is the reported rapid-swipe false
+   * positive.
+   */
+  const [hasPlayedThisActivation, setHasPlayedThisActivation] = useState(false);
   // A tap-to-pause is a choice about the episode in front of the viewer, not
   // a lasting property of that episode. Without this reset it becomes one:
   // `isManuallyPaused` feeds `shouldPlay`, so swiping away from a paused
@@ -582,10 +776,27 @@ export function DramaFeedItem({
       // full new budget of automatic authorization retries rather than
       // inheriting whatever was left over from this stint.
       setAuthRetryAttempt(0);
-      // 11R remediation ADDENDUM: the retryability of a failure that
-      // belonged to THIS stint must not leak into whatever the next stint's
-      // own failure (if any) turns out to be.
-      setIsAuthErrorRetryable(false);
+      // TRANSIENT-ERROR UX (physical QA, 2026-09-14): `setIsAuthErrorRetryable(false)`
+      // used to run here too, to stop this stint's retryability leaking into
+      // the next stint's failure. It cannot actually leak - the flag is only
+      // ever READ conjoined with `hasPlaybackAuthError` (see
+      // `isAuthRecoveryPending` below), which this block cannot reset because
+      // that state is declared further down and is out of scope here, and it
+      // is unconditionally rewritten on every request outcome. What clearing
+      // it DID do was break the pair on reactivation: `hasPlaybackAuthError`
+      // stayed true while its retryable half went false, so a 429/network
+      // failure that was already scheduled for automatic retry rendered the
+      // TERMINAL "video unavailable" surface instead of the reconnecting
+      // badge. Leaving it alone is what lets a recoverable failure keep
+      // saying "reconnecting" while it recovers.
+      //
+      // FALSE-RECONNECTING FIX (same QA pass): the stall arm needs "has this
+      // player rendered a frame in THIS activation", not the lifetime-scoped
+      // `hasStartedPlaying` (which the poster needs, and which is deliberately
+      // never reset on deactivation). Resetting the stint-scoped flag here is
+      // what stops a merely-passed-through item from arming a 2.5s stall clock
+      // it can no longer satisfy.
+      setHasPlayedThisActivation(false);
       // STREAMING RECOVERY: leaving the active slot cancels recovery outright
       // (the scheduling effects below are all gated on `isActive`, and their
       // cleanups clear the pending timer), and the next activation gets a
@@ -671,6 +882,14 @@ export function DramaFeedItem({
   // never be replaced by the poster again for the same video, or the
   // poster would flicker back in on every pause/swipe-away.
   const [hasStartedPlaying, setHasStartedPlaying] = useState(false);
+  /**
+   * ARTWORK RESOLUTION, matching `series-episode-row.tsx`'s ordered-candidate
+   * shape (which physical QA drove on 2026-08-22 for this same backend gap).
+   * Latched per URL so a presigned URL that has expired falls through to the
+   * next candidate instead of retrying the identical request forever, rather
+   * than being retried on every render.
+   */
+  const [failedPosterUrls, setFailedPosterUrls] = useState<readonly string[]>([]);
   // The viewer's quality choice for THIS item. Auto (adaptive, the backend's
   // master playlist) unless they picked a rendition; a manual choice holds the
   // rendition NAME, never its tokened URL, so a pre-expiry re-authorization
@@ -688,6 +907,7 @@ export function DramaFeedItem({
     setAuthRetryAttempt(0);
     setIsAuthErrorRetryable(false);
     setHasStartedPlaying(false);
+    setHasPlayedThisActivation(false);
     // STREAMING RECOVERY: a recovery in progress belongs to the video that
     // stalled, never to whatever video this instance is handed next - the
     // same per-video scope rule as the grant and the rate above.
@@ -720,6 +940,16 @@ export function DramaFeedItem({
   useLayoutEffect(() => {
     isActiveRef.current = isActive;
   }, [isActive]);
+
+  // [RPQA] Mirrors for the log-only reads described at `authRetryAttemptRef`.
+  // `pressDiagnosticsRef` additionally keeps `handlePlayPause`'s identity
+  // stable: it is a Pressable's `onPress`, and making it churn on every
+  // `shouldPlay` flip would re-render the very control whose responsiveness
+  // this instrumentation exists to measure.
+  useLayoutEffect(() => {
+    authRetryAttemptRef.current = authRetryAttempt;
+    videoIdRef.current = video.id;
+  }, [authRetryAttempt, video.id]);
   // Distinguishes "the latest authorization request for this item" from
   // any earlier one still in flight. Bumped every time a new request is
   // issued; a response is only ever applied when its own id still matches
@@ -740,6 +970,14 @@ export function DramaFeedItem({
   // caller) can bail out on the CURRENT in-flight status instead of
   // dispatching a second concurrent request for this item.
   const isPlaybackAuthRequestInFlightRef = useRef(false);
+  // [RPQA] Read ONLY by timeline log lines inside callbacks/effects whose
+  // dependency arrays must not grow. Mirroring through refs keeps the
+  // instrumentation from changing when `requestAuthorization` or the
+  // prefetch-adopt effect re-run, which is the difference between observing
+  // this round's bugs and perturbing them.
+  const authRetryAttemptRef = useRef(0);
+  const videoIdRef = useRef(video.id);
+  const pressDiagnosticsRef = useRef({ shouldPlay: false, isManuallyPaused: false });
   // 11R remediation ADDENDUM: `true` only for the very first authorization
   // fetch this mounted instance will ever need, AND only when it is already
   // the active item on its first render - lazy `useRef` init runs exactly
@@ -777,30 +1015,185 @@ export function DramaFeedItem({
   // `resolvePlaybackSource` swaps in the response's MP4 `fallback` rather than
   // leaving the viewer with nothing.
   const isHlsPlayableHere = canPlayHlsInThisRuntime() && !hasWebHlsFailed;
+  // The ordered artwork candidates for this card. Only ONE exists on the feed
+  // contract today (`video.thumbnailUrl`); `posterUrl` is null whenever every
+  // candidate is empty or has already failed, which is what selects the
+  // branded fallback in the render below instead of an unloadable `{uri: ''}`.
+  // VISUAL-1 verification signal. Reports WHICH candidate won, never the URL
+  // itself - the covers are presigned, and `rpqa` would redact them anyway.
+  const posterKind = useMemo(() => {
+    if (video.thumbnailUrl && !failedPosterUrls.includes(video.thumbnailUrl)) {
+      return 'episode-thumbnail';
+    }
+    if (seriesCoverUrl && !failedPosterUrls.includes(seriesCoverUrl)) {
+      return 'series-cover';
+    }
+
+    return 'branded-fallback';
+  }, [video.thumbnailUrl, seriesCoverUrl, failedPosterUrls]);
+
+  const posterUrl = useMemo(() => {
+    // Ordered by specificity: this episode's own still first (the backend may
+    // start populating it at any time), then the series cover, which is what
+    // actually exists today. The branded surface stays as the last resort for
+    // a series whose cover has not been uploaded.
+    const candidates = [video.thumbnailUrl ?? '', seriesCoverUrl ?? ''];
+
+    return candidates.find((url) => url.length > 0 && !failedPosterUrls.includes(url)) ?? null;
+  }, [video.thumbnailUrl, seriesCoverUrl, failedPosterUrls]);
+  // PREP-3 (physical QA, 2026-09-16): this item's OWN direct subscription to
+  // the preparation registry, keyed on its own `video.id`. This is what
+  // removes Home from the critical path entirely - `useSyncExternalStore`'s
+  // subscribe callback lets React schedule a re-render of THIS component the
+  // instant `publishPreparedAuthorization(video.id, ...)` notifies, with no
+  // requirement that Home (or any sibling feed cell) render first. Measured
+  // on device before this fix: AUTH_SUCCESS -> the item merely RECEIVING a
+  // changed prop cost 747ms on its own, because that path went through
+  // Home's own commit. See `video-preparation-registry.ts`'s doc comment for
+  // the full before/after.
+  const subscribeToOwnPreparation = useCallback(
+    (listener: () => void) => subscribePreparedAuthorization(video.id, listener),
+    [video.id]
+  );
+  // The snapshot is the validity gate: an EXPIRED registry entry reads as
+  // "nothing prepared" here, so it can never become this item's source below
+  // (the adopt effect refuses it for state on the same rule). The registry
+  // itself stays a plain store - `useFeedPreparationWindow` owns replacing
+  // an expired entry on its next window computation.
+  const getOwnPreparedAuthorization = useCallback(() => {
+    const prepared = getPreparedAuthorization(video.id);
+
+    return prepared && Date.parse(prepared.expiresAt) > Date.now() ? prepared : undefined;
+  }, [video.id]);
+  const preparedAuthorization = useSyncExternalStore(
+    subscribeToOwnPreparation,
+    getOwnPreparedAuthorization,
+    getOwnPreparedAuthorization
+  );
+
+  // PREP-3, measured on device 2026-09-15 with the registry alone: the grant
+  // reached this item instantly (PREPARATION_PUBLISHED ~1 ms after
+  // AUTH_SUCCESS), but the source still landed 0.4-1.3 s later, because
+  // adoption went notification render -> passive effect -> microtask
+  // setState -> second render, and each of those hops queued behind whatever
+  // else the JS thread was doing. So the SOURCE is derived here, in the
+  // notification render itself: the prepared grant stands in for
+  // `playbackAuth` until the adopt effect below commits it to state. That
+  // effect commits the SAME object reference, so `effectivePlaybackAuth`
+  // does not change identity when state catches up, `playbackSource` keeps
+  // its identity, and `useVideoPlayer` - keyed on the serialized source -
+  // never reconstructs the player it already built. Everything keyed on
+  // `playbackAuth` STATE (the activation-fetch dedupe, expiry refresh,
+  // retries) is untouched: state still adopts, just no longer on the
+  // critical path.
+  const effectivePlaybackAuth = playbackAuth ?? preparedAuthorization ?? null;
+
+  // PLAYER-LIFECYCLE-1: this item's rank in the feed's media-source window
+  // (N-1 / N / N+1 / N+2, else OUTSIDE_WINDOW; UNBOUNDED outside any feed).
+  // Subscribed with a selector that returns only THIS item's rank, so a
+  // window publish re-renders just the items whose rank changed.
+  const getOwnSourceRank = useCallback(() => feedSourceRankFor(video.id), [video.id]);
+  const sourceRank = useSyncExternalStore(
+    subscribeFeedSourceWindow,
+    getOwnSourceRank,
+    getOwnSourceRank
+  );
+  // THE retention rule. Only OUTSIDE_WINDOW forbids a source; the
+  // authorization itself is kept (state), so re-entry re-derives the same
+  // source in the same render with no fetch. A null source makes
+  // `useVideoPlayer` release this player and hold a source-less placeholder
+  // instead - decoder, buffered media and allocator memory go with it, the
+  // React cell and its metadata stay. This is the same mechanism a quality
+  // switch already uses (a changed serialized source reconstructs the
+  // player), so nothing new happens natively.
+  const isSourceAllowed = isFeedSourceAllowed(sourceRank);
+
   const playbackSource = useMemo(
     () =>
-      playbackAuth
+      effectivePlaybackAuth && isSourceAllowed
         ? resolvePlaybackSource(
-            playbackAuth,
+            effectivePlaybackAuth,
             accessToken,
             isHlsPlaybackEnabled(),
             playbackQuality,
             isHlsPlayableHere
           )
         : null,
-    [playbackAuth, accessToken, playbackQuality, isHlsPlayableHere]
+    [effectivePlaybackAuth, isSourceAllowed, accessToken, playbackQuality, isHlsPlayableHere]
   );
   // The wrapping element the web HLS engine locates its `<video>` inside.
   // Unused on native (`attachWebHlsEngine` ignores it there).
   const videoLayerRef = useRef<View>(null);
   const hasPlaybackUrl = playbackSource !== null;
   const videoViewRef = useRef<VideoView>(null);
+
   const isInFullscreenRef = useRef(false);
   const hasSeekedToResumeRef = useRef(false);
+  // Hoisted ABOVE `useVideoPlayer` (their maintaining effects still live
+  // further down, next to the generation-swap logic that owns them) purely so
+  // the setup callback below can read them: the callback runs DURING the
+  // render in which a new player is constructed, which is the only moment a
+  // start position can be applied before the new source is ever exposed.
+  const lastKnownPositionRef = useRef(0);
+  const previousPlayerRef = useRef<VideoPlayer | null>(null);
+
   const player = useVideoPlayer(playbackSource, (nextPlayer) => {
     nextPlayer.loop = true;
-    nextPlayer.timeUpdateEventInterval = TIME_UPDATE_INTERVAL_SECONDS;
+    // `timeUpdateEventInterval` is deliberately NOT set here any more - see
+    // the position-tracking effect below `feedDesiredOwner`, which owns it.
+
+    // QUALITY-SWITCH CONTINUITY (physical QA, 2026-09-14): a quality change
+    // does not replace the SOURCE on this player - `useVideoPlayer` is keyed
+    // on the serialized source, so it destroys the player and constructs a new
+    // one, born at 0:00. The restore-seek further down cannot help: it is
+    // gated on the new player reporting `readyToPlay`, and on Android that IS
+    // the moment frame 0 becomes visible. So the viewer saw 17s -> 0s -> 17s.
+    //
+    // Seeding here instead is what removes the 0s exposure entirely: the
+    // absolute `currentTime` setter is the one position API expo-video defers
+    // and re-applies to the item as it loads (iOS holds it in its
+    // DangerousPropertiesStore; Android enqueues the seek on the same FIFO
+    // main queue as `prepare()`), so the FIRST frame this player ever renders
+    // is already at the restored position. `seekBy` cannot do this - it goes
+    // straight to the native player and is dropped while the item is loading,
+    // which is exactly why the existing restore had to wait for readiness.
+    //
+    // Both guards matter: `previousPlayerRef.current !== null` means this is a
+    // REPLACEMENT for the same video (a genuinely new video has had both refs
+    // zeroed by the video-id effect), and a null source is the transient
+    // placeholder generation that must never be seeded.
+    const startSeconds =
+      playbackSource !== null && previousPlayerRef.current !== null
+        ? lastKnownPositionRef.current
+        : 0;
+
+    if (startSeconds > 0) {
+      nextPlayer.currentTime = startSeconds;
+    }
   });
+
+  /**
+   * REAL-FRAME-PRELOAD / VISUAL-1: the ONLY signal that means "a real decoded
+   * frame of THIS video is on the surface".
+   *
+   * Declared here, right after the player, because it is now the TOP of the
+   * visual hierarchy: cover art and the branded fallback exist only while this
+   * is false. Nothing else - not `isActive`, not playback ownership, not
+   * `playingChange` - may gate the real frame.
+   *
+   * Latched to the PLAYER INSTANCE rather than a boolean, which buys the
+   * generation safety for free:
+   *  - a stale first-frame event from a replaced generation cannot mark the
+   *    CURRENT player frame-ready (identity mismatch),
+   *  - a quality switch or token refresh constructs a new player, so readiness
+   *    resets to false for exactly that new generation,
+   *  - a new `video.id` gets a new player, which resets the latch implicitly.
+   * No timers, and no separate counter to keep in sync.
+   */
+  const [firstFrameRenderedForPlayer, setFirstFrameRenderedForPlayer] = useState<VideoPlayer | null>(
+    null
+  );
+  const hasRenderedFirstFrame = firstFrameRenderedForPlayer === player;
 
   // Work unit "HLS WEB PLAYBACK": on web, attach a JavaScript HLS engine to
   // the `<video>` `VideoView` rendered, for the browsers that have no HLS of
@@ -894,6 +1287,13 @@ export function DramaFeedItem({
     // the refusal for DISPLAY below; it never makes one.
     playbackRequestIdRef.current += 1;
     const requestId = playbackRequestIdRef.current;
+
+    rpqa('AUTH_REQUEST_START', {
+      videoId: video.id,
+      requestId,
+      attempt: authRetryAttemptRef.current,
+    });
+
     setHasPlaybackAuthError(false);
     setPlaybackAccessRequirement(null);
     // 11R remediation ADDENDUM: flipped for the lifetime of THIS request
@@ -953,6 +1353,11 @@ export function DramaFeedItem({
         return;
       }
 
+      rpqa('AUTH_REQUEST_SUCCESS', {
+        videoId: video.id,
+        requestId,
+        kind: authorization.kind,
+      });
       setAuthRetryAttempt(0);
       setIsAuthErrorRetryable(false);
       setPlaybackAuth(authorization);
@@ -971,6 +1376,15 @@ export function DramaFeedItem({
       // never re-labelled as a login problem for someone who is already
       // logged in, and a network/transport failure is never re-labelled as a
       // premium upsell.
+      rpqa('AUTH_REQUEST_FAILURE', {
+        videoId: video.id,
+        requestId,
+        attempt: authRetryAttemptRef.current,
+        // Status/code only - never the response body, never the URL.
+        status: requestError instanceof ApiError ? requestError.status : 'none',
+        code: requestError instanceof ApiError ? requestError.code : 'unknown',
+        retryable: isRetryablePlaybackAuthError(requestError),
+      });
       setPlaybackAccessRequirement(classifyPlaybackAccessRequirement(requestError, accessToken));
       setIsAuthErrorRetryable(isRetryablePlaybackAuthError(requestError));
     } finally {
@@ -998,6 +1412,116 @@ export function DramaFeedItem({
   useEffect(() => {
     isPlaybackAuthRequestInFlightRef.current = false;
   }, [requestAuthorization]);
+
+  // Adopts a prepared grant into STATE the moment THIS item's own
+  // subscription (`preparedAuthorization`, declared above `playbackSource`)
+  // reports one, without waiting for activation. The SOURCE no longer waits
+  // for this - `effectivePlaybackAuth` already derived it in the notification
+  // render - so this effect is the state catch-up that keeps the activation
+  // dedupe, expiry refresh and retry logic keyed on `playbackAuth` working
+  // exactly as before. Gated on `!playbackAuth` alone - not
+  // on `isActive` - so the one narrow race where a prefetch resolves in the
+  // exact same render as this item becoming active still adopts it instead of
+  // falling through to a redundant fetch. Setting `playbackAuth` here only
+  // feeds the `playbackSource` memo (so the player can hold a real source and
+  // start buffering); it never calls play() or touches playback ownership -
+  // only the reconciler effect below does that, and only when `shouldPlay`
+  // (which still hard-requires `isActive`) says so. The activation effect
+  // right below this one already skips its own fetch whenever `playbackAuth`
+  // is present and unexpired, so an item that arrives here pre-adopted incurs
+  // no duplicate authorization request when it later becomes active.
+  useEffect(() => {
+    // PLAYER-LIFECYCLE-1: an EXPIRED adopted grant no longer blocks a fresh
+    // one - an item re-entering the window after a long time takes the
+    // registry's new grant instead of sitting on a dead URL.
+    const hasValidPlaybackAuth =
+      playbackAuth !== null && Date.parse(playbackAuth.expiresAt) > Date.now();
+
+    if (hasValidPlaybackAuth || !preparedAuthorization) {
+      return;
+    }
+
+    rpqa('ITEM_PREPARATION_NOTIFICATION', {
+      videoId: videoIdRef.current,
+      isActive: isActiveRef.current,
+      kind: preparedAuthorization.kind,
+    });
+
+    const isExpired = Date.parse(preparedAuthorization.expiresAt) <= Date.now();
+
+    if (isExpired) {
+      return;
+    }
+
+    // Deferred to a microtask (matching this file's `requestAuthorization`
+    // convention): never call setState synchronously in an effect body.
+    let isCancelled = false;
+
+    rpqa('PREFETCH_AUTH_AVAILABLE', {
+      videoId: videoIdRef.current,
+      isActive: isActiveRef.current,
+      kind: preparedAuthorization.kind,
+      // How much of the grant's life is left, in seconds - a duration, never
+      // the grant itself.
+      remainingSeconds: Math.round((Date.parse(preparedAuthorization.expiresAt) - Date.now()) / 1000),
+    });
+
+    void Promise.resolve().then(() => {
+      if (!isCancelled) {
+        rpqa('PLAYBACK_AUTH_ADOPTED', { videoId: videoIdRef.current });
+        setPlaybackAuth(preparedAuthorization);
+      }
+    });
+
+    return () => {
+      isCancelled = true;
+    };
+  }, [playbackAuth, preparedAuthorization]);
+
+  // PLAYER-LIFECYCLE-1, re-entry. An item that left the source window keeps
+  // its adopted authorization as plain state (the SOURCE is what it drops),
+  // so coming back as N-1 / N / N+1 / N+2 re-derives the same source in the
+  // same render - no fetch, no registry round trip. Two housekeeping cases
+  // live here, in an effect:
+  //  - back in as a preparation target with a still-valid grant that the
+  //    registry no longer holds (pruned on exit): republish it, so the window
+  //    hook's settle-time dedupe finds it and issues NO new request. On the
+  //    ordinary first-time path the registry already holds this exact object
+  //    and nothing happens.
+  //  - back in INACTIVE with an EXPIRED grant: drop it, so the next render
+  //    stops deriving a source from a dead URL and the hook fetches a fresh
+  //    grant exactly as for a never-prepared item. The ACTIVE item's own
+  //    activation effect already refreshes an expired grant, so it is left
+  //    to that path.
+  useEffect(() => {
+    if (!playbackAuth || !isSourceAllowed) {
+      return;
+    }
+
+    if (Date.parse(playbackAuth.expiresAt) <= Date.now()) {
+      if (isActive) {
+        return;
+      }
+
+      let isCancelled = false;
+
+      void Promise.resolve().then(() => {
+        if (!isCancelled) {
+          setPlaybackAuth(null);
+        }
+      });
+
+      return () => {
+        isCancelled = true;
+      };
+    }
+
+    const isPreparationTarget = sourceRank === 'NEXT_1' || sourceRank === 'NEXT_2';
+
+    if (isPreparationTarget && getPreparedAuthorization(video.id) !== playbackAuth) {
+      publishPreparedAuthorization(video.id, playbackAuth);
+    }
+  }, [playbackAuth, isSourceAllowed, sourceRank, isActive, video.id]);
 
   // Fetches on activation (or reactivation, or a video-id change while
   // already active) whenever there is no still-valid cached grant. Gated on
@@ -1161,13 +1685,265 @@ export function DramaFeedItem({
   // other effect may start playback. (isInFullscreen is deliberately not part
   // of it: in native fullscreen the native controls own playback and the
   // reconciler abstains instead.)
+  /**
+   * PERF-2: the feed's AUTHORITATIVE desired owner, read reactively.
+   *
+   * `isActive` is a React prop, and on device it lags the real decision by
+   * ~620-676 ms because its commit waits out the fling. Once an imperative
+   * handoff has named a different video, this item's stale `isActive={true}`
+   * must NOT be allowed to restart it - that is exactly the outgoing-player
+   * restart this gate exists to prevent.
+   *
+   * `null` means no handoff has ever been requested, which keeps a
+   * DramaFeedItem rendered outside the feed behaving exactly as before: the
+   * gate can only ever narrow, never widen.
+   */
+  const feedDesiredOwner = useSyncExternalStore(
+    subscribeFeedPlaybackDesiredOwner,
+    feedPlaybackDesiredOwner,
+    feedPlaybackDesiredOwner
+  );
+  const isFeedPlaybackAllowed = feedDesiredOwner === null || feedDesiredOwner === video.id;
+
+  // Physical QA, 2026-09-15: the "~430-460 ms periodic re-render of every
+  // mounted cell" measured on device. Root cause (a per-hook render-reason
+  // diff on device, since removed): `timeUpdateEventInterval`
+  // used to be set on EVERY player in the `useVideoPlayer` setup callback -
+  // including the nine inactive items' source-less placeholder players - and
+  // expo-video's `useEvent` re-renders on every `timeUpdate` payload (a fresh
+  // object each event, even while `currentTime` stays 0). At 0.25 s that was
+  // four full renders per second per mounted item, ten items in lockstep,
+  // from mount - which is what starved the direct-delivery path: the target
+  // item's own `useSyncExternalStore` render and its effects queued behind
+  // ~40 renders/s of a component this size.
+  //
+  // Behavior-identical by construction: the two consumers of the event
+  // (`playbackProgressRatio` for the progress bar and the
+  // `lastKnownPositionRef` mirror the generation-swap restore reads) both
+  // describe a position that only MOVES while this item is the one playing.
+  // An inactive item is at 0 or frozen where it was paused, `useEvent`'s
+  // state keeps that last value when events stop, so nothing it renders or
+  // restores changes. Enabled by the imperative desired owner as well as
+  // `isActive`, so the incoming item ticks from the moment the feed hands it
+  // playback (PERF-2) rather than ~600-900 ms later when React agrees.
+  const isPositionTrackingWanted = isActive || feedDesiredOwner === video.id;
+
+  useEffect(() => {
+    try {
+      // Same idiom as the `player.muted` / `player.playbackRate` writes below:
+      // a native shared-object property, not React state.
+      // eslint-disable-next-line react-hooks/immutability
+      player.timeUpdateEventInterval = isPositionTrackingWanted
+        ? TIME_UPDATE_INTERVAL_SECONDS
+        : 0;
+    } catch {
+      // The native shared object can already be released during teardown;
+      // there is nothing left to throttle.
+    }
+  }, [player, isPositionTrackingWanted]);
+
+  // HLS-STARTUP-1: the forward-buffer bound (see the constants' doc comment).
+  // Keyed on the same focus signal as position tracking, so the incoming item
+  // gets its full buffer the instant the feed hands it playback (PERF-2) and
+  // the OUTGOING item stops filling its focused target the instant it loses
+  // it - both hundreds of milliseconds before React delivers `isActive`.
+  // Applied to the existing player in place: no reconstruction, no seek,
+  // nothing already buffered is discarded.
+  useEffect(() => {
+    try {
+      applyForwardBufferTarget(
+        player,
+        isPositionTrackingWanted ? FOCUSED_BUFFER_OPTIONS : PREPARED_BUFFER_OPTIONS
+      );
+    } catch {
+      // Released during teardown; nothing left to bound.
+    }
+  }, [player, isPositionTrackingWanted]);
+
   const shouldPlay =
     hasPlaybackUrl &&
     isActive &&
+    isFeedPlaybackAllowed &&
     isScreenFocused &&
     isAppForeground &&
     !isManuallyPaused &&
     !adVisible;
+
+  /**
+   * Everything `shouldPlay` requires EXCEPT `isActive` - because the imperative
+   * handoff is the thing that decides activeness, hundreds of milliseconds
+   * before React agrees. Used only by the feed controller below.
+   */
+  const canStartImperatively =
+    hasPlaybackUrl && isScreenFocused && isAppForeground && !isManuallyPaused && !adVisible;
+
+  /**
+   * PERF-2 PHASE A - the ONE media command layer for this item.
+   *
+   * Before this, three paths each re-implemented "acquire ownership, then
+   * play" / "release ownership, then pause": the reconciler, the tap handler,
+   * and the ownership revocation closure. That duplication is what made a
+   * fourth (imperative) path dangerous. Now all of them route here, so
+   * single-player ownership, idempotence and the staleness rule are enforced
+   * in exactly one place.
+   *
+   * `hasCommandedPlayRef` is what makes a play idempotent across the window
+   * that matters: `player.playing` stays FALSE for the ~500-900 ms a native
+   * player needs to confirm, so guarding on it alone would let the delayed
+   * React commit issue a second play() for a start the imperative handoff
+   * already made. Cleared by every pause, and by a new player generation.
+   */
+  // Mirrors the `statusChange` event value (declared further down, next to the
+  // hook that produces it). A ref because `commandPlay` must keep a stable
+  // identity - it is a dependency of the reconciler and of the feed controller.
+  const playerStatusRef = useRef<string>('idle');
+  const hasCommandedPlayRef = useRef(false);
+  /**
+   * The player-reported status at which the last play was commanded. It is what
+   * separates the DUPLICATE we must block from the RETRY we must keep:
+   *
+   * - duplicate: the delayed React commit re-runs the reconciler while the
+   *   player's status has not moved. Blocked.
+   * - retry: a play issued while the source was still resolving did not take,
+   *   and the player has since reported a NEW status (the long-standing reason
+   *   `status` is a reconciler dependency at all). Allowed, once per status.
+   */
+  const lastPlayCommandStatusRef = useRef<string | null>(null);
+
+  useEffect(() => {
+    hasCommandedPlayRef.current = false;
+    lastPlayCommandStatusRef.current = null;
+  }, [player]);
+
+  // Entering native fullscreen hands playback to the platform controls, which
+  // can pause behind our back - so any outstanding play command is no longer
+  // outstanding, and exiting must be free to issue a fresh one. Deliberately
+  // NOT keyed on `shouldPlay` going false: `commandPause` already clears the
+  // flag on every real pause, whereas clearing it whenever the flag's own
+  // eligibility dips would re-open the duplicate the flag exists to prevent
+  // (on device `shouldPlay` for the INCOMING item flips false -> true when the
+  // late React commit lands, long after the imperative handoff started it).
+  useEffect(() => {
+    if (isInFullscreen) {
+      hasCommandedPlayRef.current = false;
+      lastPlayCommandStatusRef.current = null;
+    }
+  }, [isInFullscreen]);
+
+  const commandPause = useCallback(
+    (reason: string) => {
+      // Ownership first: plain bookkeeping that cannot throw, whereas the
+      // native call below can once the shared object has been released.
+      releasePlaybackOwnership(player);
+      hasCommandedPlayRef.current = false;
+
+      try {
+        player.pause();
+      } catch {
+        // The shared native object can already be released during teardown or
+        // after a generation swap; there is nothing left to pause.
+        return;
+      }
+
+      rpqa('PLAYER_PAUSE_INVOKED', { videoId: video.id, player: playerLabel, from: reason });
+    },
+    [player, playerLabel, video.id]
+  );
+
+  const commandPlay = useCallback(
+    (reason: string, generation?: number) => {
+      // A generation is supplied only by the imperative handoff. It pins the
+      // attempt to the handoff that requested it, so a late activation for B
+      // cannot start after C became the target.
+      if (generation !== undefined && !isFeedHandoffCurrent(video.id, generation)) {
+        rpqa('IMPERATIVE_HANDOFF_STALE', {
+          attempted: video.id,
+          current: feedPlaybackDesiredOwner() ?? 'none',
+          generation,
+        });
+
+        return false;
+      }
+
+      // Belt and braces for every OTHER path (reconciler, tap): even without a
+      // generation, an item the feed no longer wants may never start.
+      if (feedPlaybackDesiredOwner() !== null && feedPlaybackDesiredOwner() !== video.id) {
+        rpqa('IMPERATIVE_HANDOFF_STALE', {
+          attempted: video.id,
+          current: feedPlaybackDesiredOwner() ?? 'none',
+          generation: generation ?? -1,
+        });
+
+        return false;
+      }
+
+      if (player.playing) {
+        return false;
+      }
+
+      if (hasCommandedPlayRef.current && lastPlayCommandStatusRef.current === playerStatusRef.current) {
+        return false;
+      }
+
+      // Ordered handoff, BEFORE play(): acquiring pauses whoever currently owns
+      // playback, so two players are never both commanded to play - whichever
+      // order React happened to reach them in. See playback-ownership.ts.
+      acquirePlaybackOwnership(player, () => {
+        try {
+          player.pause();
+        } catch {
+          // Never rethrow: this runs INSIDE the incoming player's acquire and
+          // must not stop it from starting.
+        }
+      });
+      hasCommandedPlayRef.current = true;
+      lastPlayCommandStatusRef.current = playerStatusRef.current;
+
+      try {
+        player.play();
+      } catch {
+        hasCommandedPlayRef.current = false;
+
+        return false;
+      }
+
+      rpqa('PLAYER_PLAY_INVOKED', { videoId: video.id, player: playerLabel, from: reason });
+
+      return true;
+    },
+    [player, playerLabel, video.id]
+  );
+
+  /**
+   * PERF-2 PHASE B - this item's imperative controller.
+   *
+   * Registered per mounted item and keyed by video id, so Home never holds a
+   * raw VideoPlayer. Re-registers whenever the command closures or readiness
+   * change, and the registry starts this item on registration if it is already
+   * the desired owner - which is the readiness path for a target that could not
+   * start during the handoff itself.
+   */
+  useEffect(
+    () =>
+      registerFeedPlaybackController(video.id, {
+        activate: (generation: number) => commandPlay('imperative-handoff', generation),
+        deactivate: () => commandPause('imperative-handoff-revoke'),
+        canStart: () => canStartImperatively,
+        describe: () => ({
+          hasUsableSource: canStartImperatively,
+          playerStatus: player.status,
+        }),
+      }),
+    [video.id, commandPlay, commandPause, canStartImperatively, player]
+  );
+
+  // [RPQA] The other half of the mirror above, declared here because it reads
+  // `shouldPlay`. Keeps `handlePlayPause`'s identity stable: it is a
+  // Pressable's `onPress`, and letting it churn on every `shouldPlay` flip
+  // would re-render the very control whose responsiveness this measures.
+  useLayoutEffect(() => {
+    pressDiagnosticsRef.current = { shouldPlay, isManuallyPaused };
+  }, [shouldPlay, isManuallyPaused]);
 
   // The setup callback above only runs once at player creation, so it can't
   // react to the isMuted preference changing (e.g. the user tapping the
@@ -1266,7 +2042,43 @@ export function DramaFeedItem({
   // `player.duration`/`player.currentTime` at render) so the reseek effect
   // below re-evaluates on the render each real statusChange event causes,
   // without trusting the possibly-stale event payload itself.
+  /**
+   * PLAYPAUSE-1: what the viewer's last tap ASKED for, until the player
+   * confirms it.
+   *
+   * Strictly a UI-feedback channel. Measured on device, `playingChange` takes
+   * 900-1800 ms to arrive, and the glyph was reading it directly - so a tap
+   * left the icon unchanged for about a second and the control felt dead.
+   *
+   * It grants nothing: ownership still comes from `commandPlay`, `isPlaying`
+   * remains the single truth for analytics, progress, the stall detector and
+   * `hasStartedPlaying`, and this is cleared the moment the player agrees (or
+   * disagrees - see the reconcile below, which rolls back truthfully rather
+   * than pretending).
+   */
+  const [pendingPlaybackIntent, setPendingPlaybackIntent] = useState<'playing' | 'paused' | null>(
+    null
+  );
+
+  // PLAYPAUSE-1: the optimistic value the CHROME renders. Never fed back into
+  // playback decisions.
+  const displayedIsPlaying = pendingPlaybackIntent === null
+    ? isPlaying
+    : pendingPlaybackIntent === 'playing';
+
+  // Self-terminating render-phase reconcile, the same pattern `hasStartedPlaying`
+  // and `wasActive` already use. Clears as soon as the player's own report
+  // agrees with the tap - and equally when it contradicts it, because a failed
+  // play must show the truthful paused glyph rather than a lie.
+  if (pendingPlaybackIntent !== null && isPlaying === (pendingPlaybackIntent === 'playing')) {
+    setPendingPlaybackIntent(null);
+  }
+
   const isCurrentPlayerReady = player.status === 'readyToPlay';
+
+  useLayoutEffect(() => {
+    playerStatusRef.current = status;
+  }, [status]);
 
   // 11R PLAYBACK-STABILITY REMEDIATION: the reconciler above already commits
   // to playing (issues play()) the instant `shouldPlay` turns true, but the
@@ -1343,8 +2155,29 @@ export function DramaFeedItem({
   // cut short a first load that is merely slow.
   const isPlayerRecoveryPending =
     shouldPlay &&
-    (hasPlayerPlaybackError || (isPlaybackStalled && hasStartedPlaying)) &&
+    (hasPlayerPlaybackError || (isPlaybackStalled && hasPlayedThisActivation)) &&
     !isPlaybackRecoveryExhausted;
+
+  /**
+   * RECOVERY-1: is automatic recovery still possible or scheduled?
+   *
+   * Deliberately NOT gated on `shouldPlay`, unlike `isPlayerRecoveryPending`
+   * above. That gate is right for SCHEDULING a reload (never reload a video the
+   * viewer deliberately paused) but wrong for PRESENTATION: a player error that
+   * lands while `shouldPlay` is momentarily false - an ad on screen, the app
+   * backgrounding, a manual pause, the feed's desired-owner gate flipping
+   * mid-swipe - would otherwise make `isPlaybackReconnecting` false while the
+   * error is still true, and the terminal surface would appear for a failure
+   * the very next attempt was about to clear. That is the remaining source of
+   * the reported "Video unavailable" -> "reconnecting" ordering.
+   */
+  const isRecoveryStillPossible =
+    isPlaybackFailureTransient &&
+    !isPlaybackRecoveryExhausted &&
+    (isAuthRecoveryPending ||
+      hasPlayerPlaybackError ||
+      (isPlaybackStalled && hasPlayedThisActivation) ||
+      isManualRetryPending);
 
   const isPlaybackReconnecting =
     isActive &&
@@ -1532,6 +2365,25 @@ export function DramaFeedItem({
     setHasStartedPlaying(true);
   }
 
+  // [RPQA] The distinction this whole round turns on.
+  //
+  // `hasStartedPlaying` is flipped by `playingChange`, which means "ExoPlayer
+  // is playing" - NOT "a frame is on screen". expo-video keeps the native
+  // SurfaceView HIDDEN until its own `onRenderedFirstFrame`
+  // (VideoView.kt: `shouldHideSurfaceView = !hasEmittedFirstFrame`), and
+  // `onFirstFrameRender` is the only JS signal for that moment - it is a
+  // VideoView event, not a player event, so a warmed but unmounted player can
+  // never deliver it. The interval between these two is a window with no
+  // poster AND no visible surface, i.e. the black card. Measuring it is the
+  // point; nothing here changes behaviour.
+
+  // Same self-terminating render-phase adjust, stint-scoped - see
+  // `hasPlayedThisActivation`'s declaration for why the stall arm cannot use
+  // the lifetime flag above.
+  if (isPlaying && !hasPlayedThisActivation) {
+    setHasPlayedThisActivation(true);
+  }
+
   // The rendition the native player reports it is DECODING. Two consumers:
   // the orientation heuristic just below, and (11R quality selector) the
   // __DEV__ track report near the quality handlers - the only honest answer
@@ -1551,10 +2403,128 @@ export function DramaFeedItem({
   // observed state (rather than the intended one) is what makes it catch a
   // second player becoming audible no matter which code path started it.
   useEffect(() => {
-    reportPlayingState(playerLabel, video.id, isPlaying);
+    // Physical QA, 2026-09-16: `isPlaying` is `useEvent` state, which
+    // SURVIVES a player swap - it only re-subscribes.
+    // Under rapid swipes a paused player was released before its final
+    // `playingChange(false)` reached JS, so its source-less successor
+    // inherited `isPlaying=true` and the invariant registry reported a
+    // player with no media as "playing" for a minute. The registry is fed
+    // the NATIVE truth for THIS instance instead: a player that is not
+    // actually playing is never reported as playing.
+    const isThisPlayerPlaying = isPlaying && player.playing;
+
+    reportPlayingState(playerLabel, video.id, isThisPlayerPlaying);
+    // [RPQA] The native side of every interval this round measures: the
+    // outgoing item's pause() -> PLAYING_CHANGE_FALSE, and the incoming
+    // item's play() -> PLAYING_CHANGE_TRUE.
+    rpqa(isThisPlayerPlaying ? 'PLAYING_CHANGE_TRUE' : 'PLAYING_CHANGE_FALSE', {
+      videoId: video.id,
+      player: playerLabel,
+    });
 
     return () => reportPlayingState(playerLabel, video.id, false);
-  }, [isPlaying, video.id, playerLabel]);
+  }, [isPlaying, video.id, playerLabel, player]);
+
+  // [RPQA] Ownership/readiness inputs, logged only when one actually changes
+  // so a 120 Hz scroll cannot flood the capture.
+  useEffect(() => {
+    rpqa('SHOULD_PLAY', {
+      videoId: video.id,
+      player: playerLabel,
+      shouldPlay,
+      isActive,
+      hasPlaybackUrl,
+      isManuallyPaused,
+    });
+  }, [shouldPlay, video.id, playerLabel, isActive, hasPlaybackUrl, isManuallyPaused]);
+
+  useEffect(() => {
+    rpqa('PLAYER_STATUS', { videoId: video.id, player: playerLabel, status: player.status });
+  }, [isCurrentPlayerReady, video.id, playerLabel, player]);
+
+  // [RPQA] HLS-STARTUP-1: the native status event at DELIVERY time. The
+  // `PLAYER_STATUS` line above is logged from a render effect, so under load
+  // it trails the native `readyToPlay` by a full React commit (measured:
+  // FIRST_FRAME_RENDERED, a plain callback, landed 450-630 ms BEFORE it).
+  // Subscribing directly on the player timestamps the event itself, which
+  // is the only honest anchor for SOURCE_ASSIGNED -> READY_TO_PLAY. Dev-only
+  // by way of `rpqa`, guarded because the test double has no listener API.
+  useEffect(() => {
+    if (typeof player.addListener !== 'function') {
+      return;
+    }
+
+    const subscription = player.addListener('statusChange', ({ status: nextStatus }) => {
+      rpqa('PLAYER_STATUS_EVENT', { videoId: videoIdRef.current, status: nextStatus });
+    });
+
+    return () => subscription.remove();
+  }, [player]);
+
+  // [RPQA] Source/identity. A new `playerLabel` for the same video IS a
+  // destroyed-and-rebuilt native player (see `useVideoPlayer`'s JSON.stringify
+  // key), which discards its buffer - the thing to watch on a quality switch
+  // or a token refresh.
+  useEffect(() => {
+    // REAL-FRAME-PRELOAD: `posterVisible` is the load-bearing field. It answers
+    // "is a cover currently sitting on top of a decoded frame", which is the
+    // whole question this round turns on.
+    rpqa('POSTER_SOURCE', {
+      videoId: video.id,
+      kind: posterKind,
+      posterVisible: !hasRenderedFirstFrame,
+      hasRenderedFirstFrame,
+      isActive,
+    });
+  }, [video.id, posterKind, hasRenderedFirstFrame, isActive]);
+
+  useEffect(() => {
+    rpqa('PLAYER_IDENTITY', {
+      videoId: video.id,
+      player: playerLabel,
+      hasSource: hasPlaybackUrl,
+      isActive,
+    });
+  }, [player, playerLabel, video.id, hasPlaybackUrl, isActive]);
+
+  // [RPQA] PLAYER-LIFECYCLE-1: the four lifetimes the retention audit needs
+  // to tell apart, each as a matched pair. Cell = this React item; player =
+  // the native `VideoPlayer` `useVideoPlayer` currently holds (its cleanup
+  // runs in the same commit `useReleasingSharedObject` releases the old
+  // instance, so RELEASED is the real release); source = the player having
+  // a non-null media source; rank = position in the feed's source window.
+  useEffect(() => {
+    rpqa('CELL_MOUNTED', { videoId: video.id });
+
+    return () => {
+      rpqa('CELL_UNMOUNTED', { videoId: videoIdRef.current });
+    };
+  }, [video.id]);
+
+  useEffect(() => {
+    rpqa('PLAYER_CREATED', { videoId: video.id, player: playerLabel, hasSource: hasPlaybackUrl });
+
+    return () => {
+      rpqa('PLAYER_RELEASED', { videoId: videoIdRef.current, player: playerLabel });
+    };
+  }, [player, playerLabel, video.id, hasPlaybackUrl]);
+
+  const previousHasSourceRef = useRef(false);
+
+  useEffect(() => {
+    if (hasPlaybackUrl !== previousHasSourceRef.current) {
+      previousHasSourceRef.current = hasPlaybackUrl;
+      rpqa(hasPlaybackUrl ? 'SOURCE_ASSIGNED' : 'SOURCE_CLEARED', {
+        videoId: video.id,
+        player: playerLabel,
+        rank: sourceRank,
+      });
+    }
+  }, [hasPlaybackUrl, video.id, playerLabel, sourceRank]);
+
+  useEffect(() => {
+    rpqa('PREPARATION_RANK', { videoId: video.id, rank: sourceRank, hasSource: hasPlaybackUrl });
+  }, [video.id, sourceRank, hasPlaybackUrl]);
 
   // Deliberately NOT `!hasPlaybackUrl` anymore: that's also true for an
   // off-screen item that has never requested authorization, or an active
@@ -1569,7 +2539,43 @@ export function DramaFeedItem({
   // no recovery left (or none permitted: every access refusal, an unusable
   // 200, a disabled kill switch with no MP4) is fatal on arrival exactly as
   // it was before.
-  const hasPlaybackError = (hasPlaybackAuthError || status === 'error') && !isPlaybackReconnecting;
+  // TERMINAL-ERROR PRECEDENCE (physical QA, 2026-09-14, captured on device).
+  //
+  // `isActive` is load-bearing, and it is the fix for the reported
+  // "Video unavailable" -> "reconnecting" ordering. Measured on device:
+  //
+  //   UI_PLAYBACK_STATE videoId=video-104-05 state=TERMINAL_UNAVAILABLE
+  //     isActive=false eventStatus=error isPlayerRecoveryPending=false
+  //
+  // Both recovery predicates require the item to be ACTIVE
+  // (`isPlaybackReconnecting` directly, `isPlayerRecoveryPending` through
+  // `shouldPlay`), but this one did not - so a mounted-but-INACTIVE item was
+  // the one state where a player error had nothing able to contradict it.
+  // That became reachable the moment inactive items started holding real,
+  // buffering players (the next-item preparation work): the viewer saw the
+  // terminal copy on a card they were swiping toward, then watched it turn
+  // into "reconnecting" once it landed and recovery could finally run.
+  //
+  // An inactive item has no recovery, no retry affordance and no viewer
+  // attention, so it has no business rendering a terminal verdict. It falls
+  // through to its poster instead, and the moment it becomes active the real
+  // recovery machinery decides - reconnecting first, terminal only once that
+  // is genuinely exhausted.
+  /**
+   * RECOVERY-1: the ONE invariant.
+   *
+   * TERMINAL is permitted only when the item is active, something has actually
+   * failed, AND no automatic recovery remains possible or scheduled. Because
+   * `isRecoveryStillPossible` no longer depends on `shouldPlay`, a transient
+   * failure can no longer briefly present as terminal and then become
+   * "reconnecting" - the forbidden ordering is now unreachable without a new
+   * activation or an explicit user retry, both of which reset the budget.
+   */
+  const hasPlaybackError =
+    isActive &&
+    (hasPlaybackAuthError || status === 'error') &&
+    !isPlaybackReconnecting &&
+    !isRecoveryStillPossible;
   // PREMIUM ENTITLEMENT ERROR UX (2026-08-22): whether the CURRENT failure is
   // an ACCESS gate (the backend refused this viewer) rather than a media or
   // network one. Paired with `hasPlaybackError` so a stale requirement can
@@ -1578,6 +2584,53 @@ export function DramaFeedItem({
   // clears the requirement at request start.
   const accessRequirement = hasPlaybackError ? playbackAccessRequirement : null;
   const isPlaybackAccessGated = accessRequirement !== null;
+
+  // [RPQA] The derived presentation state, with every boolean that produced
+  // it. This is the line that has to explain how TERMINAL_UNAVAILABLE can be
+  // followed by RECONNECTING on a healthy device - note in particular that
+  // `isPlaybackReconnecting` requires `isActive`, while the terminal surface
+  // does not, so a mounted-but-INACTIVE item that holds a prefetched source
+  // can show the terminal copy with no recovery state to contradict it.
+  useEffect(() => {
+    rpqa('UI_PLAYBACK_STATE', {
+      videoId: video.id,
+      state: isPlaybackAccessGated
+        ? 'ACCESS_GATED'
+        : hasPlaybackError
+          ? 'TERMINAL_UNAVAILABLE'
+          : isPlaybackReconnecting
+            ? 'RECONNECTING'
+            : hasStartedPlaying
+              ? 'PLAYING_SURFACE'
+              : 'LOADING',
+      isActive,
+      hasPlaybackAuthError,
+      eventStatus: status,
+      isAuthErrorRetryable,
+      authRetryAttempt,
+      isPlaybackFailureTransient,
+      isAuthRecoveryPending,
+      isPlayerRecoveryPending,
+      isManualRetryPending,
+      isPlaybackRecoveryExhausted,
+    });
+  }, [
+    video.id,
+    isPlaybackAccessGated,
+    hasPlaybackError,
+    isPlaybackReconnecting,
+    hasStartedPlaying,
+    isActive,
+    hasPlaybackAuthError,
+    status,
+    isAuthErrorRetryable,
+    authRetryAttempt,
+    isPlaybackFailureTransient,
+    isAuthRecoveryPending,
+    isPlayerRecoveryPending,
+    isManualRetryPending,
+    isPlaybackRecoveryExhausted,
+  ]);
   const isSignInRequiredForPlayback = accessRequirement === 'sign-in';
   /**
    * The V1 (free + ads) reading of an entitlement refusal: a real refusal with
@@ -1649,8 +2702,6 @@ export function DramaFeedItem({
   // video, a moment ago" value to restore, without itself depending on
   // `playbackPositionSeconds` (which would re-run that effect on every
   // ~250ms timeUpdate tick for no reason).
-  const lastKnownPositionRef = useRef(0);
-
   useEffect(() => {
     lastKnownPositionRef.current = playbackPositionSeconds;
   }, [playbackPositionSeconds]);
@@ -1675,8 +2726,6 @@ export function DramaFeedItem({
   // still `null`), and is reset to a clean slate on every `video.id` change
   // (the effect immediately below) so a genuinely NEW video can never be
   // seeded with the PREVIOUS video's position.
-  const previousPlayerRef = useRef<typeof player | null>(null);
-
   // A genuinely NEW video must never inherit the PREVIOUS video's last known
   // position or player identity - only a player swap for the SAME video
   // (the effect below) is a restore-position case. Declared BEFORE that
@@ -1746,6 +2795,12 @@ export function DramaFeedItem({
       sourceKind: playbackAuth?.kind ?? 'none',
       playerStatus: player.status,
     });
+    // Unchanged: this half now only has to cover the `replaceAsync` reload
+    // path, where there is no constructor to seed. For a player-IDENTITY swap
+    // (the quality switch) the construction-time seed above has already put
+    // this player at the right position before its first frame, and the
+    // reconciler's pending-restore hold keeps playback from starting until
+    // this consumes the pending value - so the viewer never sees 0:00.
     player.seekBy(restoreSeconds - player.currentTime);
   }, [
     player,
@@ -1887,6 +2942,23 @@ export function DramaFeedItem({
       return;
     }
 
+    // QUALITY-SWITCH CONTINUITY: never start a replacement player while a
+    // restore is still owed. The construction-time seed above has already put
+    // an identity-swapped player at the right position, but the pending value
+    // is only consumed by the APPLY half once that player reports ready - so
+    // without this hold, play() would land in the window between the two and
+    // the viewer would hear (and, on the `replaceAsync` reload path, which has
+    // no constructor to seed, SEE) the clip restart at 0:00.
+    //
+    // This is a hold, never a drop: the APPLY half zeroes the pending value on
+    // the incoming player's first ready status, which re-runs this effect and
+    // starts playback. Deliberately only blocks play() - the pause branch
+    // below must always be reachable, or an outgoing item could be left
+    // audible.
+    if (shouldPlay && pendingGenerationRestoreSecondsRef.current > 0) {
+      return;
+    }
+
     // The single playback reconciler - the only effect allowed to call
     // play() or pause(). Skips a redundant play() when already playing:
     // repeated play() calls during fast swiping are a likely source of the
@@ -1896,33 +2968,28 @@ export function DramaFeedItem({
     // closes (adVisible flips false and this effect re-runs), without
     // needing a second effect that could otherwise race this one.
     if (shouldPlay) {
-      if (!player.playing) {
-        // Ordered handoff, BEFORE play(): React commits passive effects in
-        // tree order, so on a BACKWARD swipe this item's effect runs before
-        // the outgoing item's own pause effect. Acquiring here pauses
-        // whoever currently owns playback first, so the two players are
-        // never both commanded to play - regardless of which one React
-        // happened to reach first. See services/playback/playback-ownership.
-        acquirePlaybackOwnership(player, () => {
-          try {
-            player.pause();
-          } catch {
-            // The shared native object can already be released by the time a
-            // superseded generation is asked to relinquish playback; there is
-            // nothing left to pause then. Never rethrow: this runs INSIDE the
-            // incoming player's acquire, and must not stop it from starting.
-          }
-        });
-        reportPlaybackDecision(playerLabel, video.id, 'play', 'shouldPlay:true', {
-          isActive,
-          isScreenFocused,
-          isAppForeground,
-          isManuallyPaused,
-          sourceKind: playbackAuth?.kind ?? 'none',
-          playerStatus: status,
-        });
-        player.play();
-      }
+      // PERF-2: the reconciler is now a CONSISTENCY layer. On the feed's happy
+      // path the imperative handoff has already started this item, and
+      // `commandPlay` no-ops - which is what keeps the delayed React commit
+      // from issuing a duplicate play(). It still matters for every non-feed
+      // route into playback: ad dismissal, app foreground, screen focus,
+      // fullscreen exit, a resolved authorization.
+      reportPlaybackDecision(playerLabel, video.id, 'play', 'shouldPlay:true', {
+        isActive,
+        isScreenFocused,
+        isAppForeground,
+        isManuallyPaused,
+        sourceKind: playbackAuth?.kind ?? 'none',
+        playerStatus: status,
+      });
+      rpqa('RECONCILER_PLAY_DECISION', {
+        videoId: video.id,
+        player: playerLabel,
+        playerStatus: player.status,
+        eventStatus: status,
+      });
+      commandPlay('reconciler');
+
       return;
     }
 
@@ -1962,8 +3029,13 @@ export function DramaFeedItem({
     // already taken ownership - so an outgoing item settling late can never
     // leave the feed ownerless while the incoming player is legitimately
     // playing.
-    releasePlaybackOwnership(player);
-    player.pause();
+    rpqa('RECONCILER_PAUSE_DECISION', {
+      videoId: video.id,
+      player: playerLabel,
+      isActive,
+      wasPlaying: player.playing,
+    });
+    commandPause('reconciler');
     // `status` is a dependency on purpose. play() issued while the source is
     // still resolving does not always take, and without re-evaluating when
     // the player reports readyToPlay nothing ever retries - the item just
@@ -1982,8 +3054,17 @@ export function DramaFeedItem({
     // (e.g. a `playbackAuth` object identity change that does not actually
     // change `shouldPlay`), which is exactly the "additional churn" this
     // remediation exists to remove, not add.
+    //
+    // QUALITY-SWITCH CONTINUITY: `isCurrentPlayerReady` is the dependency
+    // that makes the pending-restore hold above a hold rather than a stall.
+    // It is the SAME signal the APPLY half consumes the restore on, and it is
+    // `player.status` read live - deliberately not the `status` event payload
+    // beside it, which can still be reporting the OUTGOING player's readiness
+    // at the swap commit. APPLY is declared earlier, so within the commit
+    // where readiness flips it clears the pending value first and this
+    // re-run then finds nothing owed and starts playback.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [shouldPlay, hasPlaybackUrl, isInFullscreen, player, status]);
+  }, [shouldPlay, hasPlaybackUrl, isInFullscreen, player, status, isCurrentPlayerReady]);
 
   // Slice 15A-S1: resets the accumulated-watch-time counter whenever this
   // item stops being active, so the NEXT activation starts from zero and
@@ -2046,13 +3127,60 @@ export function DramaFeedItem({
     return () => clearTimeout(timeoutId);
   }, [isPlaying]);
 
+  /**
+   * PLAYPAUSE-1 instrumentation. `onPressIn` is the moment RN grants this
+   * Pressable the responder, so `pressIn -> onPress` isolates touch DELIVERY
+   * (an overlay stealing the first tap, a responder negotiation) from anything
+   * the handler itself does.
+   */
+  const handlePlayPausePressIn = useCallback(() => {
+    rpqa('TOUCH_PRESS_IN', { videoId: video.id, isClearDisplay });
+  }, [video.id, isClearDisplay]);
+
   const handlePlayPause = useCallback(() => {
+    // [RPQA] FIRST statement in the handler, before every guard, so the
+    // capture can tell "onPress arrived late" apart from "onPress arrived
+    // instantly and the work after it was slow" - which is exactly the
+    // A/B/C question the brief refuses to let us guess at.
+    rpqa('PLAY_PAUSE_PRESS_RECEIVED', {
+      videoId: video.id,
+      player: playerLabel,
+      isPlaying,
+      shouldPlay: pressDiagnosticsRef.current.shouldPlay,
+      isActive,
+      hasUsableAuth: playbackAuth !== null && Date.parse(playbackAuth.expiresAt) > Date.now(),
+      playerStatus: player.status,
+      isManuallyPaused: pressDiagnosticsRef.current.isManuallyPaused,
+    });
+
     // Only the active item may drive playback from its tap target. A tap
     // landing on a mounted-but-inactive item (reachable on web, or during a
     // mid-swipe layout) must never start a second player.
     if (!isActive) {
       return;
     }
+
+    // TOUCH RELIABILITY (physical QA, 2026-09-14): every action-rail button
+    // already notes a chrome interaction; the PRIMARY playback control did
+    // not. A tap that toggles `isManuallyPaused` does not need it - that flips
+    // an eligibility input, which is its own cancel-and-restart (see
+    // `noteChromeInteraction`'s own note). But the authorization branch below
+    // flips NOTHING, so a tap taken during the window where a grant is missing
+    // left the already-running idle countdown untouched: the chrome could
+    // vanish moments after the viewer deliberately pressed something, and the
+    // next tap then lands on the clear-display surface and only brings the
+    // controls back. That is the "sometimes it doesn't respond" report.
+    // Noting it here unconditionally gives play/pause the same full idle
+    // window every other control already grants.
+    noteChromeInteraction();
+
+    // Feedback first, and unconditionally: the authorization branch below
+    // returns early, and it used to do so BEFORE this ran - so during the
+    // (potentially multi-second) window where a grant is missing or being
+    // refetched, a tap changed nothing on screen at all. Showing the
+    // indicator here makes every tap visibly land, whether or not it can
+    // start playback yet.
+    setIsIndicatorVisible(true);
 
     // 11R remediation ADDENDUM: `true` when the currently-held authorization
     // is missing (never fetched, or cleared by a failure) or has passed its
@@ -2074,10 +3202,14 @@ export function DramaFeedItem({
       if (!isPlaybackAuthRequestInFlight) {
         void requestAuthorization();
       }
+
+      // The tap DID do something - it started (or joined) a re-authorization.
+      // Surfacing it through the existing reconnecting badge rather than
+      // leaving the viewer with a dead control is the whole point; this is
+      // already a disjunct of `isPlaybackReconnecting`.
+      setIsManualRetryPending(true);
       return;
     }
-
-    setIsIndicatorVisible(true);
 
     if (isPlaying) {
       reportPlaybackDecision(playerLabel, video.id, 'pause', 'user-tap', {
@@ -2088,8 +3220,12 @@ export function DramaFeedItem({
         sourceKind: playbackAuth?.kind ?? 'none',
         playerStatus: status,
       });
-      releasePlaybackOwnership(player);
-      player.pause();
+      rpqa('PLAY_PAUSE_STATE_MUTATION', { videoId: video.id, intent: 'pause' });
+      // PLAYPAUSE-1: the glyph flips in THIS commit, not ~1 s later when the
+      // player gets round to confirming. A pause command cannot meaningfully
+      // fail, so there is nothing to roll back here.
+      setPendingPlaybackIntent('paused');
+      commandPause('user-tap');
       setIsManuallyPaused(true);
       flushProgress();
       return;
@@ -2103,16 +3239,17 @@ export function DramaFeedItem({
       sourceKind: playbackAuth?.kind ?? 'none',
       playerStatus: status,
     });
-    acquirePlaybackOwnership(player, () => {
-      try {
-        player.pause();
-      } catch {
-        // Same contract as the reconciler's own release handler above.
-      }
-    });
-    player.play();
+    rpqa('PLAY_PAUSE_STATE_MUTATION', { videoId: video.id, intent: 'play' });
+    // PLAYPAUSE-1: optimistic ONLY while the command was actually accepted.
+    // `commandPlay` returns false when the feed no longer wants this item, or
+    // when the native call threw - and showing a playing glyph for a player
+    // that was refused would be a lie, not optimism.
+    setPendingPlaybackIntent(commandPlay('user-tap') ? 'playing' : null);
     setIsManuallyPaused(false);
   }, [
+    commandPlay,
+    commandPause,
+    noteChromeInteraction,
     isActive,
     isScreenFocused,
     isAppForeground,
@@ -2370,6 +3507,19 @@ export function DramaFeedItem({
     router.push('/rewards');
   }, []);
 
+  // [RPQA] Log-only. The native first-frame signal (see the note beside the
+  // `hasStartedPlaying` adjust above).
+
+  const handleFirstFrameRender = useCallback(() => {
+    rpqa('FIRST_FRAME_RENDERED', {
+      videoId: video.id,
+      player: playerLabel,
+      isActive,
+      hasStartedPlaying,
+    });
+    setFirstFrameRenderedForPlayer(player);
+  }, [video.id, playerLabel, isActive, hasStartedPlaying, player]);
+
   const handleFullscreenEnter = useCallback(() => {
     setIsInFullscreen(true);
     lockOrientation(ScreenOrientation.OrientationLock.LANDSCAPE);
@@ -2525,6 +3675,7 @@ export function DramaFeedItem({
               // Done/collapse affordance people already know, without
               // touching the in-feed UI.
               nativeControls={isInFullscreen}
+              onFirstFrameRender={handleFirstFrameRender}
               onFullscreenEnter={handleFullscreenEnter}
               onFullscreenExit={handleFullscreenExit}
               player={player}
@@ -2532,22 +3683,64 @@ export function DramaFeedItem({
               ref={videoViewRef}
               style={styles.video}
             />
-            {/* 11R PLAYBACK-STABILITY REMEDIATION: replaces the cold-open
-                black screen with the video's own thumbnail - real content,
-                not an empty frame - for exactly as long as no real frame has
-                ever been shown for THIS video (`hasStartedPlaying`, flipped
-                by a genuine `playingChange` event, never a timer). Sits on
-                top of the VideoView (declared after it, RN's default paint
-                order) so it disappears in a single step the instant real
-                playback is confirmed, rather than the two of them racing to
-                paint over each other. */}
-            {hasStartedPlaying ? null : (
+            {/* VISUAL-1 (physical QA, 2026-09-15). Held until the CURRENT
+                player renders its first frame - not until `playingChange`.
+                Measured on device, that distinction was the black card AND the
+                ">2s autoplay" complaint, which turned out to be one bug:
+
+                  53994949 FIRST_FRAME_RENDERED video-010-09 isActive=false
+                  53997958 PLAYER_PLAY_INVOKED  video-010-09   (+9ms)
+                           ... 1768 ms ...
+                           playingChange=true -> poster finally removed
+
+                The surface had a real frame ready three seconds before the
+                swipe; the cover sat on top of it for another 1.8 s waiting for
+                a native confirmation that says nothing about what is visible.
+                expo-video hides its SurfaceView until `onRenderedFirstFrame`
+                (VideoView.kt: `shouldHideSurfaceView = !hasEmittedFirstFrame`),
+                so first-frame is both the earliest and the only honest moment
+                to uncover it. Sits on top of the VideoView (declared after it,
+                RN's default paint order) so the swap is a single step.
+
+                REAL-FRAME-PRELOAD addendum: this whole block is now further
+                gated on `showPosterOverlay` (default true, Home passes
+                false). The Home feed's product target is that a real decoded
+                frame is what appears here, not artwork - see that prop's own
+                doc comment for why. */}
+            {!showPosterOverlay || hasRenderedFirstFrame ? null : posterUrl !== null ? (
               <Image
                 testID="feed-item-poster"
+                // `memory-disk` (Discover's poster already uses it) rather
+                // than expo-image's `disk` default: a feed card is re-entered
+                // constantly, and a disk read + decode on every re-entry is
+                // exactly the residual flash this layer exists to remove.
+                cachePolicy="memory-disk"
                 contentFit={isHorizontal ? 'contain' : 'cover'}
+                onError={() => {
+                  setFailedPosterUrls((current) =>
+                    current.includes(posterUrl) ? current : [...current, posterUrl]
+                  );
+                }}
                 pointerEvents="none"
-                source={{ uri: video.thumbnailUrl }}
+                source={{ uri: posterUrl }}
                 style={styles.poster}
+              />
+            ) : (
+              // ARTWORK GAP (physical QA, 2026-09-14): with no candidate URL
+              // there is nothing to load, and the layer underneath is `#000` -
+              // which IS the "black card while the next video prepares"
+              // symptom. The backend declares `VideoResponseDto.thumbnailUrl`
+              // but populates it for 0/42 rows (docs/discover-content-hub.md;
+              // the same finding is pinned in series-episode-row.test.tsx), so
+              // today this branch is what every feed card renders until its
+              // first frame. A branded surface is NOT fabricated artwork: it
+              // claims nothing about the title, it only stops the card reading
+              // as broken. The moment the column is populated the candidate
+              // chain above picks it up with no further change here.
+              <View
+                pointerEvents="none"
+                style={styles.posterFallback}
+                testID="feed-item-poster-fallback"
               />
             )}
           </>
@@ -2731,8 +3924,12 @@ export function DramaFeedItem({
           // labelled play/pause; with that gone, the label belongs on the
           // control itself. An unlabelled primary playback button is a real
           // screen-reader defect, not a test detail.
-          accessibilityLabel={isPlaying ? t('feed.pause') : t('feed.play')}
+          accessibilityLabel={displayedIsPlaying ? t('feed.pause') : t('feed.play')}
           accessibilityRole="button"
+          // PLAYPAUSE-1 instrumentation: `onPressIn` fires the moment the
+          // responder is granted, `onPress` on release - so the capture can
+          // separate touch DELIVERY from handler work.
+          onPressIn={handlePlayPausePressIn}
           onPress={handlePlayPause}
           style={({ pressed }) => [styles.playPauseButton, pressed && styles.buttonPressed]}>
           {/* 11R PLAYBACK-STABILITY REMEDIATION: `!isWaitingToStartPlayback`
@@ -2759,7 +3956,7 @@ export function DramaFeedItem({
           {isIndicatorVisible && !isWaitingToStartPlayback && !isPlaybackReconnecting ? (
             <View testID="feed-item-play-pause-indicator" style={styles.playPauseCircle}>
               <SymbolView
-                name={{ ios: isPlaying ? 'pause.fill' : 'play.fill', android: isPlaying ? 'pause' : 'play_arrow', web: isPlaying ? 'pause' : 'play_arrow' }}
+                name={{ ios: displayedIsPlaying ? 'pause.fill' : 'play.fill', android: displayedIsPlaying ? 'pause' : 'play_arrow', web: displayedIsPlaying ? 'pause' : 'play_arrow' }}
                 size={30}
                 tintColor="#fff"
               />
@@ -3041,6 +4238,19 @@ const styles = StyleSheet.create({
   // 11R PLAYBACK-STABILITY REMEDIATION: identical geometry to `video` above
   // (it sits directly on top of the VideoView) - real content instead of a
   // black frame for exactly as long as no real frame has been shown yet.
+  /**
+   * `Palette.surface`, not the `#000` of the layer underneath: with no artwork
+   * to load this IS the card, so it has to read as a deliberate surface rather
+   * than a dead frame. The title/episode overlays already sit on top of it.
+   */
+  posterFallback: {
+    position: 'absolute',
+    top: 0,
+    right: 0,
+    bottom: 0,
+    left: 0,
+    backgroundColor: Palette.surface,
+  },
   poster: {
     position: 'absolute',
     top: 0,

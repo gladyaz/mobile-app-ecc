@@ -46,6 +46,9 @@ function mockStartupInputs(overrides: {
   } as ReturnType<typeof useSeriesProgress>);
   mockedUseVideoCatalog.mockReturnValue({
     videos: overrides.videos ?? [VIDEO_1],
+    // VISUAL-1: startup does not consult artwork, so an empty join is the
+    // honest default here rather than a fixture the tests never read.
+    seriesCoverUrlById: new Map<string, string>(),
     isLoading: overrides.isLoading ?? false,
     error: overrides.error ?? null,
     refresh: jest.fn(),

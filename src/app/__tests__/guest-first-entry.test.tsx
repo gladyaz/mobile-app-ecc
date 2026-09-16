@@ -42,6 +42,14 @@ jest.mock('expo-router', () => ({
   useLocalSearchParams: () => ({}),
 }));
 
+// PHASE 9 (physical QA, 2026-09-16): Home now reads the tab bar height itself
+// (once, hoisted out of every feed cell - see `(tabs)/index.tsx`'s own
+// comment), so this mock is required here even though `DramaFeedItem` is
+// mocked away entirely below and never touches it.
+jest.mock('expo-router/js-tabs', () => ({
+  useBottomTabBarHeight: () => 56,
+}));
+
 jest.mock('expo-symbols', () => ({
   SymbolView: 'SymbolView',
 }));

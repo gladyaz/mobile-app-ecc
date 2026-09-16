@@ -3,7 +3,7 @@
  * (which decides WHEN to show an ad) from whatever concretely presents one
  * (`interstitial-adapter.ts` in production, a fake in tests). Plain module,
  * no React - `ad-controller.ts`'s `onVideoTransition()` is called from
- * `(tabs)/index.tsx`'s deliberately-stable `handleViewableItemsChanged`
+ * `(tabs)/index.tsx`'s deliberately-stable `handleAnalyticsViewableItemsChanged`
  * callback (see that file), so it must not depend on any hook or context.
  */
 export type Presenter = {

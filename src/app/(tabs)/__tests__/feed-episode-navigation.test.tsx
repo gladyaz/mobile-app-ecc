@@ -46,6 +46,14 @@ jest.mock('expo-router', () => ({
   useLocalSearchParams: () => mockParams,
 }));
 
+// PHASE 9 (physical QA, 2026-09-16): Home now reads the tab bar height itself
+// (once, hoisted out of every feed cell - see `(tabs)/index.tsx`'s own
+// comment), so this mock is required here even though `DramaFeedItem` is
+// mocked away entirely below and never touches it.
+jest.mock('expo-router/js-tabs', () => ({
+  useBottomTabBarHeight: () => 56,
+}));
+
 jest.mock('expo-symbols', () => ({ SymbolView: 'SymbolView' }));
 
 jest.mock('@/services/ads/ad-controller', () => ({
@@ -55,7 +63,13 @@ jest.mock('@/services/ads/ad-controller', () => ({
 
 jest.mock('@/services/analytics/analytics-queue', () => ({ trackEvent: jest.fn() }));
 
-jest.mock('@/services/videos/video-service', () => ({ getVideoFeed: jest.fn() }));
+jest.mock('@/services/videos/video-service', () => ({
+  getVideoFeed: jest.fn(),
+  // The two-ahead preparation hook fetches for whatever rows are mounted
+  // around the aligned page. Nothing here consumes a grant (the item is
+  // mocked), so the request simply never resolves.
+  getPlaybackAuthorization: jest.fn(() => new Promise(() => {})),
+}));
 
 // The player, its gate and its chrome are covered by
 // `components/__tests__/drama-feed-item.test.tsx`. Here it reports the three
@@ -159,6 +173,38 @@ async function measureViewport(getByTestId: (id: string) => unknown, height = VI
   });
 }
 
+/**
+ * PLAYER-LIFECYCLE-1: with `initialNumToRender={3}` the aligned page is no
+ * longer part of the initial batch, so - exactly as on the device - its row
+ * mounts only once the list has reported the scroll that `scrollToOffset`
+ * produced. The real FlatList never receives a native scroll here, so this
+ * delivers that one event (plus the list's own layout, which VirtualizedList
+ * needs to size its render window) and waits for the row.
+ */
+async function settleAlignedPage(
+  getByTestId: (id: string) => unknown,
+  index: number,
+  extent = VIEWPORT_HEIGHT
+) {
+  const list = getByTestId('feed-list') as never;
+
+  // VirtualizedList sizes its render window from `_listMetrics`, which only
+  // `onContentSizeChange` feeds (the content container's own layout on
+  // device), and freezes the window while that length is 0.
+  await fireEvent(list, 'contentSizeChange', 390, (index + 6) * extent);
+  // Then the scroll itself, with the full native shape `_onScroll` reads.
+  await fireEvent(list, 'scroll', {
+    nativeEvent: {
+      contentOffset: { x: 0, y: index * extent },
+      contentSize: { width: 390, height: (index + 6) * extent },
+      layoutMeasurement: { width: 390, height: extent },
+    },
+  });
+  await waitFor(() => {
+    expect(getByTestId(`feed-item-video-${index + 1}`)).toBeTruthy();
+  });
+}
+
 let scrollToOffset: jest.SpyInstance;
 let scrollToIndex: jest.SpyInstance;
 
@@ -221,6 +267,7 @@ describe('series detail -> feed episode navigation', () => {
         animated: false,
       });
     });
+    await settleAlignedPage(getByTestId, 5);
     expect(getByTestId('active-video-6').props.children).toBe('active');
     expect(getByTestId('tier-video-6').props.children).toBe('premium');
     expect(getByTestId('tier-video-2').props.children).toBe('free');
@@ -391,6 +438,7 @@ describe('series detail -> feed episode navigation', () => {
     for (const [params] of scrollToOffset.mock.calls) {
       expect(params.offset % VIEWPORT_HEIGHT).toBe(0);
     }
+    await settleAlignedPage(getByTestId, 6);
     expect(getByTestId('height-video-7').props.children).toBe(String(VIEWPORT_HEIGHT));
     expect(getByTestId('active-video-7').props.children).toBe('active');
   });
@@ -444,6 +492,7 @@ describe('series detail -> feed episode navigation', () => {
       offset: 6 * VIEWPORT_HEIGHT,
       animated: false,
     });
+    await settleAlignedPage(getByTestId, 6);
     expect(getByTestId('active-video-7').props.children).toBe('active');
     expect(getByTestId('active-video-2').props.children).toBe('inactive');
   });
@@ -522,6 +571,7 @@ describe('feed re-snap after a viewport change', () => {
     await waitFor(() => {
       expect(scrollToOffset).toHaveBeenCalledTimes(1);
     });
+    await settleAlignedPage(getByTestId, 5);
 
     // Act: the viewport gets shorter.
     const SHORTER_VIEWPORT = VIEWPORT_HEIGHT - 200;

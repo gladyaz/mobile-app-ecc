@@ -8,8 +8,29 @@ import { AUTO_CLEAR_DISPLAY_DELAY_MS } from '@/constants/clear-display';
 import { FeedBottomGap, Typography } from '@/constants/theme';
 import { useClearDisplayState } from '@/hooks/use-clear-display-state';
 import { ApiError } from '@/services/api/client';
-import { resetPlaybackInvariantForTests } from '@/services/debug/playback-invariant';
-import { resetPlaybackOwnershipForTests } from '@/services/playback/playback-ownership';
+import {
+  playbackPlayerLabel,
+  resetPlaybackInvariantForTests,
+} from '@/services/debug/playback-invariant';
+import {
+  requestFeedPlaybackHandoff,
+  resetFeedPlaybackHandoffForTests,
+} from '@/services/playback/feed-playback-handoff';
+import {
+  publishFeedSourceWindow,
+  resetFeedSourceWindowForTests,
+} from '@/services/playback/feed-source-window';
+import {
+  currentPlaybackOwnerForTests,
+  resetPlaybackOwnershipForTests,
+} from '@/services/playback/playback-ownership';
+import {
+  getPreparedAuthorization,
+  publishPreparedAuthorization,
+  removePreparedAuthorization,
+  resetVideoPreparationRegistryForTests,
+  videoPreparationRegistrySnapshot,
+} from '@/services/playback/video-preparation-registry';
 import type { Episode } from '@/types/series';
 import type {
   HlsPlaybackAuthorization,
@@ -146,6 +167,7 @@ jest.mock('@/stores/entitlement', () => ({
 let mockLatestVideoViewProps: {
   onFullscreenEnter?: () => void;
   onFullscreenExit?: () => void;
+  onFirstFrameRender?: () => void;
   nativeControls?: boolean;
 } = {};
 const mockExitFullscreen = jest.fn(() => Promise.resolve());
@@ -226,7 +248,11 @@ jest.mock('expo-video', () => {
     }),
     VideoView: ReactModule.forwardRef(
       (
-        props: { onFullscreenEnter?: () => void; onFullscreenExit?: () => void },
+        props: {
+          onFullscreenEnter?: () => void;
+          onFullscreenExit?: () => void;
+          onFirstFrameRender?: () => void;
+        },
         ref: unknown
       ) => {
         mockLatestVideoViewProps = props;
@@ -501,6 +527,17 @@ describe('DramaFeedItem', () => {
     // ever drives a player to playing=true would leak into the next one.
     resetPlaybackInvariantForTests();
     resetPlaybackOwnershipForTests();
+    // PERF-2: the imperative handoff is module-level state too. Without this a
+    // test that requests a handoff would gate every later test's playback.
+    resetFeedPlaybackHandoffForTests();
+    // PREP-3: the preparation registry is module-level state too - without
+    // this a published authorization from one test would still be there,
+    // already "prepared", when the next test mounts an item with the same
+    // video id.
+    resetVideoPreparationRegistryForTests();
+    // PLAYER-LIFECYCLE-1: the source window is module-level state too; a
+    // published window would otherwise gate every later test's source.
+    resetFeedSourceWindowForTests();
     // No speed reset is needed here: the playback rate is per-item useState,
     // so it dies with the unmount at the end of each test. There is no
     // module-level speed left to leak into the next one.
@@ -732,10 +769,14 @@ describe('DramaFeedItem', () => {
     // automatically, which is the whole point of not hardcoding an offset.
     // (`useFeedBottomAnchor`'s own suite covers the arithmetic across device
     // shapes; this pins that the MOVED control actually consumes it.)
-    mockBottomTabBarHeight.mockReturnValue(0);
-
+    //
+    // PHASE 9: `tabBarHeight` is now a prop passed down from Home, not a
+    // Context this component reads itself - so the hidden-bar shape is driven
+    // by passing 0 directly, not by mocking `useBottomTabBarHeight`.
     const video = buildVideo();
-    const { getByTestId } = await renderFeedItem(<DramaFeedItem video={video} {...baseProps} />);
+    const { getByTestId } = await renderFeedItem(
+      <DramaFeedItem video={video} {...baseProps} tabBarHeight={0} />
+    );
 
     const clusterStyle = StyleSheet.flatten(getByTestId('feed-item-episode-cluster').props.style);
     const overlayStyle = StyleSheet.flatten(getByTestId('feed-item-bottom-overlay').props.style);
@@ -4161,6 +4202,182 @@ describe('DramaFeedItem', () => {
       expect(incomingPlayer?.seekBy).toHaveBeenCalledWith(42 - (incomingPlayer?.currentTime ?? 0));
     });
 
+    /**
+     * QUALITY-SWITCH CONTINUITY (physical QA, 2026-09-14).
+     *
+     * The report: changing quality 17s into an episode showed 17s -> 0:00 ->
+     * 17s. The reseek above is real, but it can only run once the INCOMING
+     * player reports ready - and on Android that is the same moment its first
+     * frame becomes visible, so the restart was always on screen before the
+     * seek could hide it.
+     *
+     * Both halves of the fix are asserted below, and neither is a timeout:
+     * the replacement player is BORN at the right position, and playback is
+     * held until the restore is genuinely consumed.
+     */
+    describe('continuity across a quality change', () => {
+      /** Drives "this item has been playing for `seconds`, and is ready." */
+      function reportPlayingAt(seconds: number) {
+        const { useEvent } = jest.requireMock<typeof import('expo')>('expo');
+
+        (useEvent as jest.Mock).mockImplementation(
+          (_player: unknown, eventName: string, defaultValue: unknown) => {
+            if (eventName === 'statusChange') {
+              return { status: 'readyToPlay', error: undefined };
+            }
+            if (eventName === 'timeUpdate') {
+              return {
+                currentTime: seconds,
+                currentLiveTimestamp: null,
+                currentOffsetFromLive: null,
+                bufferedPosition: 0,
+              };
+            }
+            if (eventName === 'playingChange') {
+              return { isPlaying: true };
+            }
+            return defaultValue;
+          }
+        );
+      }
+
+      afterEach(() => {
+        // `clearMocks` clears calls, not implementations, so the override
+        // above would otherwise follow every later case in this file.
+        const { useEvent } = jest.requireMock<typeof import('expo')>('expo');
+
+        (useEvent as jest.Mock).mockImplementation(
+          (_player: unknown, _eventName: string, defaultValue: unknown) => defaultValue
+        );
+      });
+
+      it("constructs the replacement player already at the viewer's position, and holds playback until the restore lands", async () => {
+        authorizeHls(360, 720);
+
+        const video = buildVideo();
+        const { getByLabelText, getByTestId, rerender } = await renderFeedItem(
+          <DramaFeedItem video={video} {...baseProps} isActive />
+        );
+        await act(async () => {});
+
+        reportPlayingAt(17);
+        await act(async () => {
+          rerender(<DramaFeedItem video={video} {...baseProps} isActive />);
+        });
+
+        await openSheet(getByLabelText);
+        await act(async () => {
+          fireEvent.press(getByTestId('playback-settings-quality-720p'));
+        });
+
+        const incomingPlayer = findPlayerByUri(variantUrl('720p')) as unknown as {
+          play: jest.Mock;
+          currentTime: number;
+          status: string;
+        };
+
+        // THE fix: the position is applied in the constructor, which is the
+        // only moment that precedes the player's first frame. `currentTime`
+        // (absolute) and not `seekBy` - only the absolute setter is deferred
+        // and re-applied by expo-video while the item is still loading.
+        expect(incomingPlayer.currentTime).toBe(17);
+
+        // And nothing is audible at the wrong position in the meantime: the
+        // reconciler holds play() while a restore is still owed.
+        expect(incomingPlayer.play).not.toHaveBeenCalled();
+      });
+
+      it('is a hold and not a drop - playback resumes the moment the incoming player is ready', async () => {
+        authorizeHls(360, 720);
+
+        const video = buildVideo();
+        const { getByLabelText, getByTestId, rerender } = await renderFeedItem(
+          <DramaFeedItem video={video} {...baseProps} isActive />
+        );
+        await act(async () => {});
+
+        reportPlayingAt(17);
+        await act(async () => {
+          rerender(<DramaFeedItem video={video} {...baseProps} isActive />);
+        });
+
+        await openSheet(getByLabelText);
+        await act(async () => {
+          fireEvent.press(getByTestId('playback-settings-quality-720p'));
+        });
+
+        const incomingPlayer = findPlayerByUri(variantUrl('720p')) as unknown as {
+          play: jest.Mock;
+          status: string;
+        };
+
+        expect(incomingPlayer.play).not.toHaveBeenCalled();
+
+        // The incoming player reports ready - the restore is consumed and
+        // the hold lifts in the same pass. No timer is involved in either.
+        incomingPlayer.status = 'readyToPlay';
+        await act(async () => {
+          rerender(<DramaFeedItem video={video} {...baseProps} isActive />);
+        });
+
+        expect(incomingPlayer.play).toHaveBeenCalled();
+      });
+
+      it("never seeds a genuinely NEW video with the previous episode's position", async () => {
+        jest.useFakeTimers();
+        try {
+          authorizeHls(360, 720);
+
+          const videoA = buildVideo({ id: 'video-a' });
+          const { rerender } = await renderFeedItem(
+            <DramaFeedItem video={videoA} {...baseProps} isActive />
+          );
+          await act(async () => {});
+
+          reportPlayingAt(42);
+          await act(async () => {
+            rerender(<DramaFeedItem video={videoA} {...baseProps} isActive />);
+          });
+
+          // A new video arrives in the same mounted instance. Its player is a
+          // FIRST generation, not a replacement - the seed's
+          // `previousPlayerRef` guard is what has to tell those two apart.
+          const newVideoMaster = 'https://gateway.example.com/t/tok-b/master.m3u8';
+
+          mockGetPlaybackAuthorization.mockResolvedValue(
+            buildHlsPlaybackAuthorization({
+              masterUrl: newVideoMaster,
+              renditions: [
+                {
+                  quality: '720p',
+                  width: 720,
+                  height: 1280,
+                  url: 'https://gateway.example.com/t/tok-b/720p/index.m3u8',
+                },
+              ],
+            })
+          );
+
+          await act(async () => {
+            rerender(
+              <DramaFeedItem video={buildVideo({ id: 'video-b' })} {...baseProps} isActive />
+            );
+          });
+          await act(async () => {
+            await jest.advanceTimersByTimeAsync(TEST_PLAYBACK_AUTH_SETTLE_MS);
+          });
+
+          const newVideoPlayer = findPlayerByUri(newVideoMaster) as unknown as
+            | { currentTime: number }
+            | undefined;
+
+          expect(newVideoPlayer?.currentTime).toBe(0);
+        } finally {
+          jest.useRealTimers();
+        }
+      });
+    });
+
     it('pauses the outgoing player on a quality swap, so only one player is ever live', async () => {
       authorizeHls(360, 720);
 
@@ -5296,7 +5513,14 @@ describe('DramaFeedItem', () => {
         expect(getByTestId('feed-item-poster')).toBeTruthy();
       });
 
-      it('hides the poster once a real playingChange event confirms playback has started, and never brings it back for the same video (no poster/video flicker)', async () => {
+      it('keeps the poster through playingChange and hides it only on the first rendered frame, then never brings it back for the same video (no poster/video flicker)', async () => {
+        // VISUAL-1 (physical QA, 2026-09-15). This used to hide on
+        // `playingChange`, and that WAS the black card: on device the frame was
+        // ready 3 s before the swipe while `playingChange` arrived 1768 ms
+        // AFTER play() - so the cover sat over a live surface for ~1.8 s.
+        // expo-video keeps its SurfaceView hidden until `onRenderedFirstFrame`,
+        // which makes first-frame both the earliest and the only honest moment
+        // to uncover it.
         const video = buildVideo();
         const { getByTestId, queryByTestId, rerender } = await renderFeedItem(
           <DramaFeedItem video={video} {...baseProps} isActive />
@@ -5312,6 +5536,14 @@ describe('DramaFeedItem', () => {
 
         await act(async () => {
           rerender(<DramaFeedItem video={video} {...baseProps} isActive />);
+        });
+
+        // Native says "playing" - but nothing is on screen yet, so the cover
+        // MUST still be up.
+        expect(getByTestId('feed-item-poster')).toBeTruthy();
+
+        await act(async () => {
+          mockLatestVideoViewProps.onFirstFrameRender?.();
         });
 
         expect(queryByTestId('feed-item-poster')).toBeNull();
@@ -5350,7 +5582,8 @@ describe('DramaFeedItem', () => {
           uri: 'https://cdn.example.com/a.jpg',
         });
 
-        // Video A starts playing - its poster is dismissed.
+        // Video A renders its first real frame - only then is its poster
+        // dismissed (VISUAL-1).
         const { useEvent } = jest.requireMock<typeof import('expo')>('expo');
         (useEvent as jest.Mock).mockImplementation(
           (_player: unknown, eventName: string, defaultValue: unknown) =>
@@ -5359,6 +5592,9 @@ describe('DramaFeedItem', () => {
 
         await act(async () => {
           rerender(<DramaFeedItem video={videoA} {...baseProps} isActive />);
+        });
+        await act(async () => {
+          mockLatestVideoViewProps.onFirstFrameRender?.();
         });
 
         expect(queryByTestId('feed-item-poster')).toBeNull();
@@ -5389,6 +5625,269 @@ describe('DramaFeedItem', () => {
 
         expect(getByText('Video tidak tersedia')).toBeTruthy();
         expect(queryByTestId('feed-item-poster')).toBeNull();
+      });
+
+      /**
+       * ARTWORK GAP (physical QA, 2026-09-14).
+       *
+       * The reported "black card while the next video prepares" is not a
+       * preload problem at all: the backend declares
+       * `VideoResponseDto.thumbnailUrl` but populates it for 0 of 42 rows
+       * (docs/discover-content-hub.md), and `video-mapper.ts` turns a missing
+       * one into `''`. An `<Image source={{uri: ''}}>` over a `#000` layer IS
+       * the black card - the poster was rendering, with nothing in it.
+       *
+       * These lock the ordered-candidate + branded-fallback shape that
+       * `series-episode-row.tsx` already uses for this same backend gap.
+       */
+      it('renders a branded fallback surface, never an unloadable empty-URI image, when the catalog has no thumbnail', async () => {
+        const { getByTestId, queryByTestId } = await renderFeedItem(
+          <DramaFeedItem video={buildVideo({ thumbnailUrl: '' })} {...baseProps} isActive={false} />
+        );
+
+        expect(getByTestId('feed-item-poster-fallback')).toBeTruthy();
+        expect(queryByTestId('feed-item-poster')).toBeNull();
+      });
+
+      it('falls back to the branded surface when the poster URL itself fails to load, and never retries that URL', async () => {
+        const video = buildVideo({ thumbnailUrl: 'https://cdn.example.com/expired.jpg' });
+        const { getByTestId, queryByTestId, rerender } = await renderFeedItem(
+          <DramaFeedItem video={video} {...baseProps} isActive={false} />
+        );
+
+        expect(getByTestId('feed-item-poster')).toBeTruthy();
+
+        await act(async () => {
+          fireEvent(getByTestId('feed-item-poster'), 'error');
+        });
+
+        expect(queryByTestId('feed-item-poster')).toBeNull();
+        expect(getByTestId('feed-item-poster-fallback')).toBeTruthy();
+
+        // Latched per URL, so a re-render cannot put the dead request back -
+        // which is what stops an expired presigned URL being retried forever.
+        await act(async () => {
+          rerender(<DramaFeedItem video={video} {...baseProps} isActive={false} />);
+        });
+
+        expect(queryByTestId('feed-item-poster')).toBeNull();
+      });
+
+      it('POSTER-FREE-REAL-FRAME: with showPosterOverlay=false, no poster or fallback ever renders, ready or not', async () => {
+        // Product correction (2026-09-15): manual physical inspection found
+        // artwork STILL visible during ordinary swiping even after VISUAL-1's
+        // first-frame latch, because the real target is TikTok/Reels-style
+        // continuous video, not "artwork, then video". The Home feed now
+        // passes `showPosterOverlay={false}`, and with it set, NOTHING stands
+        // in for a real frame - not the episode thumbnail, not the series
+        // cover, not the branded surface - at any readiness state.
+        const video = buildVideo({ thumbnailUrl: 'https://cdn.example.com/a.jpg' });
+        const { queryByTestId, rerender } = await renderFeedItem(
+          <DramaFeedItem
+            video={video}
+            {...baseProps}
+            isActive={false}
+            seriesCoverUrl="https://cdn.example.com/series-cover.jpg"
+            showPosterOverlay={false}
+          />
+        );
+
+        // Not yet ready: still no poster and no fallback - a black surface is
+        // the honest state of a genuine readiness miss, not something to
+        // paper over with artwork.
+        expect(queryByTestId('feed-item-poster')).toBeNull();
+        expect(queryByTestId('feed-item-poster-fallback')).toBeNull();
+
+        // Now ready: still nothing above the VideoView.
+        await act(async () => {
+          mockLatestVideoViewProps.onFirstFrameRender?.();
+        });
+
+        expect(queryByTestId('feed-item-poster')).toBeNull();
+        expect(queryByTestId('feed-item-poster-fallback')).toBeNull();
+
+        // And becoming active/playing changes nothing about that.
+        await act(async () => {
+          rerender(
+            <DramaFeedItem
+              video={video}
+              {...baseProps}
+              isActive
+              seriesCoverUrl="https://cdn.example.com/series-cover.jpg"
+              showPosterOverlay={false}
+            />
+          );
+        });
+
+        expect(queryByTestId('feed-item-poster')).toBeNull();
+        expect(queryByTestId('feed-item-poster-fallback')).toBeNull();
+      });
+
+      it('showPosterOverlay defaults to true, so every existing (non-feed) caller keeps the poster behavior unchanged', async () => {
+        const video = buildVideo({ thumbnailUrl: 'https://cdn.example.com/a.jpg' });
+        const { getByTestId } = await renderFeedItem(
+          <DramaFeedItem video={video} {...baseProps} isActive={false} />
+        );
+
+        // No `showPosterOverlay` prop passed at all - the default must still
+        // show a poster while unready, exactly as every other test in this
+        // file (which never passes this prop) already assumes.
+        expect(getByTestId('feed-item-poster')).toBeTruthy();
+      });
+
+      it('an INACTIVE item that has rendered a real frame shows the video, not the cover', async () => {
+        // REAL-FRAME-PRELOAD (product correction, 2026-09-15). The target is
+        // TikTok-like: while B is only entering the viewport, the viewer should
+        // already see B's REAL decoded frame - never cover art over it.
+        //
+        // Device evidence this encodes: `FIRST_FRAME_RENDERED` for the incoming
+        // item fired 1278-20244 ms BEFORE the handoff in 10 of 11 transitions,
+        // so the frame is essentially always there before the swipe. Nothing -
+        // not `isActive`, not playback ownership, not `playingChange` - may
+        // gate it.
+        const video = buildVideo({ thumbnailUrl: 'https://cdn.example.com/a.jpg' });
+        const { getByTestId, queryByTestId } = await renderFeedItem(
+          <DramaFeedItem
+            video={video}
+            {...baseProps}
+            isActive={false}
+            seriesCoverUrl="https://cdn.example.com/series-cover.jpg"
+          />
+        );
+
+        // Not prepared yet: a fallback is legitimate here.
+        expect(getByTestId('feed-item-poster')).toBeTruthy();
+
+        // The warming, still-INACTIVE player decodes its first frame.
+        await act(async () => {
+          mockLatestVideoViewProps.onFirstFrameRender?.();
+        });
+
+        // The cover is gone even though the item never became active and never
+        // reported `playingChange`.
+        expect(queryByTestId('feed-item-poster')).toBeNull();
+        expect(queryByTestId('feed-item-poster-fallback')).toBeNull();
+      });
+
+      it('a not-yet-prepared item may show the fallback, and drops it the instant its own generation renders', async () => {
+        const video = buildVideo({ thumbnailUrl: '' });
+        const { getByTestId, queryByTestId } = await renderFeedItem(
+          <DramaFeedItem video={video} {...baseProps} isActive={false} />
+        );
+
+        // No artwork of any kind available: the branded surface is the honest
+        // placeholder while nothing real exists to show.
+        expect(getByTestId('feed-item-poster-fallback')).toBeTruthy();
+
+        await act(async () => {
+          mockLatestVideoViewProps.onFirstFrameRender?.();
+        });
+
+        expect(queryByTestId('feed-item-poster-fallback')).toBeNull();
+      });
+
+      it('uses the SERIES cover when the episode has no thumbnail of its own', async () => {
+        // VISUAL-1: production serves `thumbnailUrl` for 0 of 40 feed videos,
+        // but `GET /series` carries a populated `coverUrl` for 4/4 series and
+        // every feed video maps to one of them. Home joins that once and passes
+        // it here, so a card shows real artwork instead of a branded surface.
+        const { getByTestId, queryByTestId } = await renderFeedItem(
+          <DramaFeedItem
+            video={buildVideo({ thumbnailUrl: '' })}
+            {...baseProps}
+            isActive={false}
+            seriesCoverUrl="https://cdn.example.com/series-cover.jpg"
+          />
+        );
+
+        expect(getByTestId('feed-item-poster').props.source).toEqual({
+          uri: 'https://cdn.example.com/series-cover.jpg',
+        });
+        expect(queryByTestId('feed-item-poster-fallback')).toBeNull();
+      });
+
+      it('prefers the episode thumbnail over the series cover when both exist', async () => {
+        const { getByTestId } = await renderFeedItem(
+          <DramaFeedItem
+            video={buildVideo({ thumbnailUrl: 'https://cdn.example.com/episode.jpg' })}
+            {...baseProps}
+            isActive={false}
+            seriesCoverUrl="https://cdn.example.com/series-cover.jpg"
+          />
+        );
+
+        expect(getByTestId('feed-item-poster').props.source).toEqual({
+          uri: 'https://cdn.example.com/episode.jpg',
+        });
+      });
+
+      it('falls through to the series cover when the episode thumbnail fails to load', async () => {
+        const video = buildVideo({ thumbnailUrl: 'https://cdn.example.com/dead-episode.jpg' });
+        const { getByTestId } = await renderFeedItem(
+          <DramaFeedItem
+            video={video}
+            {...baseProps}
+            isActive={false}
+            seriesCoverUrl="https://cdn.example.com/series-cover.jpg"
+          />
+        );
+
+        await act(async () => {
+          fireEvent(getByTestId('feed-item-poster'), 'error');
+        });
+
+        // The chain is ordered, not all-or-nothing: a dead first candidate must
+        // reveal the next real one, never the branded surface.
+        expect(getByTestId('feed-item-poster').props.source).toEqual({
+          uri: 'https://cdn.example.com/series-cover.jpg',
+        });
+      });
+
+      it('a new player generation brings the cover back, so a replaced player never exposes black', async () => {
+        // VISUAL-1 safety: the latch stores the PLAYER INSTANCE, so a frame
+        // belonging to a superseded generation cannot keep the cover down for
+        // the replacement that still needs it.
+        const video = buildVideo({ thumbnailUrl: 'https://cdn.example.com/a.jpg' });
+        const { getByTestId, queryByTestId, rerender } = await renderFeedItem(
+          <DramaFeedItem video={video} {...baseProps} isActive />
+        );
+
+        await act(async () => {
+          mockLatestVideoViewProps.onFirstFrameRender?.();
+        });
+        expect(queryByTestId('feed-item-poster')).toBeNull();
+
+        // A NEW video id gives this item a new player generation.
+        await act(async () => {
+          rerender(
+            <DramaFeedItem
+              video={buildVideo({ id: 'video-next', thumbnailUrl: 'https://cdn.example.com/b.jpg' })}
+              {...baseProps}
+              isActive
+            />
+          );
+        });
+
+        expect(getByTestId('feed-item-poster').props.source).toEqual({
+          uri: 'https://cdn.example.com/b.jpg',
+        });
+      });
+
+      it('still prefers real artwork whenever the catalog provides it', async () => {
+        // The fallback is a gap-filler, not a replacement: the moment the
+        // column is populated the candidate chain picks it up unchanged.
+        const { getByTestId, queryByTestId } = await renderFeedItem(
+          <DramaFeedItem
+            video={buildVideo({ thumbnailUrl: 'https://cdn.example.com/real.jpg' })}
+            {...baseProps}
+            isActive={false}
+          />
+        );
+
+        expect(getByTestId('feed-item-poster').props.source).toEqual({
+          uri: 'https://cdn.example.com/real.jpg',
+        });
+        expect(queryByTestId('feed-item-poster-fallback')).toBeNull();
       });
     });
 
@@ -6006,6 +6505,365 @@ describe('DramaFeedItem', () => {
       jest.useRealTimers();
     });
 
+    it('a merely swiped-through item never arms the stall clock on its way back', async () => {
+      // RAPID-SWIPE FALSE POSITIVE (physical QA, 2026-09-14). The stall arm
+      // read `hasStartedPlaying`, which is LIFETIME-scoped and deliberately
+      // never reset on deactivation (the poster needs it that way). Once the
+      // feed began pre-sourcing the next item, an episode that played for a
+      // moment while being swiped PAST kept that flag forever - so merely
+      // returning to it armed a 2.5s "reconnecting" clock over a perfectly
+      // healthy cold load. The arm now uses a stint-scoped flag instead.
+      const { view, video, player } = await renderPlayingItem();
+
+      // Swiped past...
+      player.playing = false;
+      await act(async () => {
+        view.rerender(<DramaFeedItem video={video} {...baseProps} isActive={false} />);
+      });
+
+      // ...and back. This activation has yet to render a frame, which is a
+      // cold load the poster already explains - not an interruption.
+      await act(async () => {
+        view.rerender(<DramaFeedItem video={video} {...baseProps} isActive />);
+      });
+
+      await advanceInSteps(TEST_STALL_VISIBLE_MS + 2000);
+
+      expect(view.queryByTestId('feed-item-reconnecting')).toBeNull();
+      // And nothing was "recovered" either: a reload here would cut short a
+      // first load that is merely slow.
+      expect(player.replaceAsync).not.toHaveBeenCalled();
+    });
+
+    it('keeps a recoverable authorization failure on "reconnecting" across a scroll-away and back', async () => {
+      // TRANSIENT-ERROR UX (physical QA, 2026-09-14). Deactivation used to
+      // clear `isAuthErrorRetryable` while leaving `hasPlaybackAuthError`
+      // set, which broke the pair: re-entering an episode whose grant had
+      // failed with a 429/network blip showed the TERMINAL "video
+      // unavailable" surface, for a failure the very next scheduled retry was
+      // about to disprove.
+      mockGetPlaybackAuthorization.mockRejectedValue(
+        new ApiError(0, 'NETWORK_ERROR', 'Network request failed.')
+      );
+
+      const video = buildVideo();
+      const view = await renderFeedItem(<DramaFeedItem video={video} {...baseProps} isActive />);
+
+      expect(view.getByTestId('feed-item-reconnecting')).toBeTruthy();
+
+      await act(async () => {
+        view.rerender(<DramaFeedItem video={video} {...baseProps} isActive={false} />);
+      });
+      await act(async () => {
+        view.rerender(<DramaFeedItem video={video} {...baseProps} isActive />);
+      });
+
+      // Same failure, same honest label - the round trip is not new evidence.
+      expect(view.getByTestId('feed-item-reconnecting')).toBeTruthy();
+      expect(view.queryByText('Video tidak tersedia')).toBeNull();
+    });
+
+    it('never shows a terminal verdict on an INACTIVE item, which is what produced "unavailable" then "reconnecting"', async () => {
+      // Captured on the physical device (2026-09-14), rapid-swipe run:
+      //
+      //   UI_PLAYBACK_STATE videoId=video-104-05 state=TERMINAL_UNAVAILABLE
+      //     isActive=false eventStatus=error isPlayerRecoveryPending=false
+      //
+      // An inactive item held a real, buffering player (next-item
+      // preparation), that player errored, and NOTHING could contradict it -
+      // both recovery predicates require `isActive`. So the viewer read
+      // "Video unavailable" on a card they were swiping toward, then watched
+      // it become "reconnecting" the moment it landed. This locks that
+      // ordering out at its source.
+      const video = buildVideo();
+      // The device scenario exactly: an INACTIVE item that holds a real,
+      // buffering player because next-item preparation handed it a grant.
+      // Without the prefetch an inactive item has no source at all, and the
+      // bug is unreachable - which is why it only appeared once preparation
+      // shipped.
+      const prefetched = buildPlaybackAuthorization({
+        playbackUrl: `https://media.example.com/${video.id}.mp4`,
+      });
+      // PREP-3: a prepared grant is now delivered via the registry, not a
+      // prop - publish it before mount so the item's own
+      // `subscribePreparedAuthorization` subscription sees it immediately.
+      publishPreparedAuthorization(video.id, prefetched);
+      const view = await renderFeedItem(
+        <DramaFeedItem video={video} {...baseProps} isActive={false} />
+      );
+
+      await act(async () => {});
+
+      const itemPlayer = playerFor(`https://media.example.com/${video.id}.mp4`);
+      const { useEvent } = jest.requireMock<typeof import('expo')>('expo');
+
+      // The player this inactive item is warming fails.
+      itemPlayer.status = 'error';
+      (useEvent as jest.Mock).mockImplementation(
+        (_player: unknown, eventName: string, defaultValue: unknown) =>
+          eventName === 'statusChange'
+            ? { status: 'error', error: new Error('player died') }
+            : defaultValue
+      );
+
+      try {
+        await act(async () => {
+          view.rerender(<DramaFeedItem video={video} {...baseProps} isActive={false} />);
+        });
+
+        // No terminal verdict, and no retry affordance, on a card nobody is
+        // watching and nothing can recover.
+        expect(view.queryByText('Video tidak tersedia')).toBeNull();
+        expect(view.queryByTestId('feed-item-playback-retry')).toBeNull();
+
+        // And on activation it is recovery that speaks first - never the
+        // terminal copy.
+        await act(async () => {
+          view.rerender(<DramaFeedItem video={video} {...baseProps} isActive />);
+        });
+
+        expect(view.getByTestId('feed-item-reconnecting')).toBeTruthy();
+        expect(view.queryByText('Video tidak tersedia')).toBeNull();
+      } finally {
+        (useEvent as jest.Mock).mockImplementation(
+          (_player: unknown, _eventName: string, defaultValue: unknown) => defaultValue
+        );
+      }
+    });
+
+    it('never shows terminal while recovery is still possible, even if shouldPlay has dipped', async () => {
+      // RECOVERY-1 (physical QA, 2026-09-15). The previous inactive-only guard
+      // was not enough: `isPlayerRecoveryPending` requires `shouldPlay`, so a
+      // player error landing while playback was momentarily ineligible - an ad,
+      // a manual pause, the feed's desired-owner gate flipping mid-swipe - made
+      // the reconnecting predicate false while the error stayed true, and the
+      // TERMINAL surface appeared for a failure the next attempt would clear.
+      const video = buildVideo();
+      const view = await renderFeedItem(<DramaFeedItem video={video} {...baseProps} isActive />);
+      const { useEvent } = jest.requireMock<typeof import('expo')>('expo');
+
+      (useEvent as jest.Mock).mockImplementation(
+        (_player: unknown, eventName: string, defaultValue: unknown) =>
+          eventName === 'statusChange'
+            ? { status: 'error', error: new Error('transient decode failure') }
+            : defaultValue
+      );
+
+      try {
+        // The viewer has paused, so `shouldPlay` is false - but the failure is
+        // still transient and its recovery budget is untouched.
+        await act(async () => {
+          fireEvent.press(view.getByTestId('feed-item-play-pause'));
+        });
+        await act(async () => {
+          view.rerender(<DramaFeedItem video={video} {...baseProps} isActive />);
+        });
+
+        expect(view.queryByText('Video tidak tersedia')).toBeNull();
+      } finally {
+        (useEvent as jest.Mock).mockImplementation(
+          (_player: unknown, _eventName: string, defaultValue: unknown) => defaultValue
+        );
+      }
+    });
+
+    it('still lands on the terminal surface for a failure no retry could fix', async () => {
+      // The other half of the same rule: only failures a retry could plausibly
+      // fix get the reconnecting treatment. A 200 with no usable media is a
+      // stable state, and saying "reconnecting" about it would be a lie.
+      mockGetPlaybackAuthorization.mockRejectedValue(
+        new ApiError(409, 'MEDIA_PLAYBACK_SOURCE_UNAVAILABLE', 'No source.')
+      );
+
+      const view = await renderFeedItem(
+        <DramaFeedItem video={buildVideo()} {...baseProps} isActive />
+      );
+
+      expect(view.getByText('Video tidak tersedia')).toBeTruthy();
+      expect(view.queryByTestId('feed-item-reconnecting')).toBeNull();
+    });
+
+    it('flips the icon on the tap itself, without waiting for native playingChange', async () => {
+      // PLAYPAUSE-1 (physical QA, 2026-09-15). Measured on device,
+      // `playingChange` arrives 900-1800 ms after the command, and the glyph
+      // read it directly - so a tap left the control visually unchanged for
+      // about a second and felt dead. The icon now renders the viewer's INTENT
+      // until the player agrees.
+      const video = buildVideo();
+      const view = await renderFeedItem(<DramaFeedItem video={video} {...baseProps} isActive />);
+      const player = playerFor(`https://media.example.com/${video.id}.mp4`);
+      const { useEvent } = jest.requireMock<typeof import('expo')>('expo');
+
+      player.playing = true;
+      (useEvent as jest.Mock).mockImplementation(
+        (_player: unknown, eventName: string, defaultValue: unknown) =>
+          eventName === 'playingChange' ? { isPlaying: true } : defaultValue
+      );
+
+      try {
+        await act(async () => {
+          view.rerender(<DramaFeedItem video={video} {...baseProps} isActive />);
+        });
+        expect(view.getByTestId('feed-item-play-pause').props.accessibilityLabel).toBe('Pause');
+
+        // The viewer taps pause. Native has NOT confirmed - `playingChange`
+        // still reports true, exactly as on device for the next ~1 s.
+        await act(async () => {
+          fireEvent.press(view.getByTestId('feed-item-play-pause'));
+        });
+
+        // The control already reads "play", in the same commit as the tap...
+        expect(view.getByTestId('feed-item-play-pause').props.accessibilityLabel).toBe('Play');
+        // ...and the media command really was issued, not merely the icon.
+        expect(player.pause).toHaveBeenCalled();
+      } finally {
+        (useEvent as jest.Mock).mockImplementation(
+          (_player: unknown, _eventName: string, defaultValue: unknown) => defaultValue
+        );
+      }
+    });
+
+    it('settles the optimistic icon to the truth once the player reports back', async () => {
+      const video = buildVideo();
+      const view = await renderFeedItem(<DramaFeedItem video={video} {...baseProps} isActive />);
+      const player = playerFor(`https://media.example.com/${video.id}.mp4`);
+      const { useEvent } = jest.requireMock<typeof import('expo')>('expo');
+
+      player.playing = true;
+      (useEvent as jest.Mock).mockImplementation(
+        (_player: unknown, eventName: string, defaultValue: unknown) =>
+          eventName === 'playingChange' ? { isPlaying: true } : defaultValue
+      );
+
+      try {
+        await act(async () => {
+          view.rerender(<DramaFeedItem video={video} {...baseProps} isActive />);
+        });
+        await act(async () => {
+          fireEvent.press(view.getByTestId('feed-item-play-pause'));
+        });
+        expect(view.getByTestId('feed-item-play-pause').props.accessibilityLabel).toBe('Play');
+
+        // Native finally agrees.
+        (useEvent as jest.Mock).mockImplementation(
+          (_player: unknown, eventName: string, defaultValue: unknown) =>
+            eventName === 'playingChange' ? { isPlaying: false } : defaultValue
+        );
+        await act(async () => {
+          view.rerender(<DramaFeedItem video={video} {...baseProps} isActive />);
+        });
+
+        // Optimism is spent: the glyph reads the truth again, and the two agree,
+        // so there is nothing left to roll back.
+        expect(view.getByTestId('feed-item-play-pause').props.accessibilityLabel).toBe('Play');
+      } finally {
+        (useEvent as jest.Mock).mockImplementation(
+          (_player: unknown, _eventName: string, defaultValue: unknown) => defaultValue
+        );
+      }
+    });
+
+    it('makes a play tap land visibly while there is no usable grant, without stacking a second request', async () => {
+      // TOUCH RELIABILITY (physical QA, 2026-09-14). The authorization branch
+      // returned BEFORE any feedback ran, so throughout the (potentially
+      // multi-second) window where a grant is missing, a tap changed nothing
+      // on screen at all - the "sometimes play doesn't respond" report.
+      const deferred = createDeferred<PlaybackAuthorization>();
+
+      mockGetPlaybackAuthorization.mockReturnValue(deferred.promise);
+
+      const view = await renderFeedItem(
+        <DramaFeedItem video={buildVideo()} {...baseProps} isActive />
+      );
+
+      expect(view.queryByTestId('feed-item-reconnecting')).toBeNull();
+      expect(mockGetPlaybackAuthorization).toHaveBeenCalledTimes(1);
+
+      await act(async () => {
+        fireEvent.press(view.getByTestId('feed-item-play-pause'));
+      });
+
+      // The tap DID something, and says so.
+      expect(view.getByTestId('feed-item-reconnecting')).toBeTruthy();
+      // ...by joining the request already in flight, never stacking a second
+      // one onto an endpoint that throttles at 60/min.
+      expect(mockGetPlaybackAuthorization).toHaveBeenCalledTimes(1);
+    });
+
+    /**
+     * PERF-2 (physical QA, 2026-09-15). On device the React commit that carries
+     * `isActive` lands ~620-676 ms after the feed has already decided the
+     * handoff. During that window the OUTGOING item is still rendered with
+     * `isActive={true}`, so any player event that re-runs its reconciler would
+     * have restarted the episode the viewer just swiped away from.
+     */
+    it('a stale isActive=true cannot restart an item the feed no longer wants', async () => {
+      const video = buildVideo();
+      const view = await renderFeedItem(<DramaFeedItem video={video} {...baseProps} isActive />);
+      const player = playerFor(`https://media.example.com/${video.id}.mp4`);
+
+      player.playing = true;
+      await act(async () => {
+        view.rerender(<DramaFeedItem video={video} {...baseProps} isActive />);
+      });
+
+      // The feed hands playback to the next episode. React has NOT caught up:
+      // this item is still rendered with isActive={true}.
+      await act(async () => {
+        requestFeedPlaybackHandoff('some-other-video');
+      });
+
+      expect(player.pause).toHaveBeenCalled();
+
+      player.play.mockClear();
+      player.playing = false;
+
+      // A player event re-runs the reconciler while `isActive` is still stale.
+      await act(async () => {
+        view.rerender(<DramaFeedItem video={video} {...baseProps} isActive />);
+      });
+
+      // The desired-owner gate is what refuses it. Without it, `shouldPlay`
+      // would still be true here and the episode would resume audibly.
+      expect(player.play).not.toHaveBeenCalled();
+    });
+
+    it('does not issue a duplicate play when the late React commit finally arrives', async () => {
+      const video = buildVideo();
+      // The device scenario: the incoming item is mounted and PREPARED (next-item
+      // preparation gave it a grant) but React still has isActive={false}.
+      const prefetched = buildPlaybackAuthorization({
+        playbackUrl: `https://media.example.com/${video.id}.mp4`,
+      });
+      publishPreparedAuthorization(video.id, prefetched);
+      const view = await renderFeedItem(
+        <DramaFeedItem video={video} {...baseProps} isActive={false} />
+      );
+
+      await act(async () => {});
+
+      const player = playerFor(`https://media.example.com/${video.id}.mp4`);
+
+      // The feed decides this item owns playback, and starts it imperatively -
+      // before any React state carries `isActive`.
+      await act(async () => {
+        requestFeedPlaybackHandoff(video.id);
+      });
+
+      const playsAfterImperativeStart = player.play.mock.calls.length;
+
+      expect(playsAfterImperativeStart).toBeGreaterThanOrEqual(1);
+
+      // React catches up hundreds of ms later: isActive finally becomes true.
+      // `player.playing` is still false, exactly as on device, where native
+      // confirmation takes ~500-900 ms.
+      await act(async () => {
+        view.rerender(<DramaFeedItem video={video} {...baseProps} isActive />);
+      });
+
+      expect(player.play.mock.calls.length).toBe(playsAfterImperativeStart);
+    });
+
     it('1: a stalled stream shows "Menyambungkan kembali…", not the fatal error', async () => {
       const { view, video, player } = await renderPlayingItem();
 
@@ -6416,6 +7274,891 @@ function AutoClearHarness({
   );
 }
 
+describe('prefetchedAuthorization (swipe-latency fix)', () => {
+  beforeEach(() => {
+    resetPlaybackInvariantForTests();
+    resetPlaybackOwnershipForTests();
+    resetVideoPreparationRegistryForTests();
+    resetFeedSourceWindowForTests();
+    // The Phase 7 desired-owner case below requests a handoff; without this
+    // the stale owner would gate every later test's playback.
+    resetFeedPlaybackHandoffForTests();
+    jest
+      .spyOn(AppState, 'addEventListener')
+      .mockImplementation((() => ({ remove: jest.fn() })) as never);
+    mockUseEntitlement.mockReturnValue({ isPremium: false, refresh: jest.fn() });
+    mockBottomTabBarHeight.mockReturnValue(56);
+    mockIsHlsPlaybackEnabled.mockReturnValue(true);
+    mockAttachWebHlsEngine.mockReturnValue(null);
+    mockCanPlayHlsInThisRuntime.mockReturnValue(true);
+    (
+      jest.requireMock<typeof import('@/services/demo/demo-mode')>('@/services/demo/demo-mode')
+        .isDemoMode as jest.Mock
+    ).mockReturnValue(false);
+    (
+      jest.requireMock<typeof import('@/services/auth/token-store')>('@/services/auth/token-store')
+        .getTokens as jest.Mock
+    ).mockReturnValue({ accessToken: 'test-access-token', refreshToken: 'test-refresh' });
+    mockGetPlaybackAuthorization.mockImplementation((videoId: string) =>
+      Promise.resolve(
+        buildPlaybackAuthorization({ playbackUrl: `https://media.example.com/${videoId}.mp4` })
+      )
+    );
+  });
+
+  type MockPlayer = { play: jest.Mock; pause: jest.Mock };
+
+  function playersFor(): MockPlayer[] {
+    const { useVideoPlayer } = jest.requireMock<typeof import('expo-video')>('expo-video');
+
+    return Array.from(
+      new Set(
+        (useVideoPlayer as jest.Mock).mock.results.map((mockResult) => mockResult.value as MockPlayer)
+      )
+    );
+  }
+
+  it('next item can prepare (adopt a real source) before becoming active, with no fetch of its own', async () => {
+    const active = buildVideo({ id: 'video-1' });
+    const next = buildVideo({ id: 'video-2' });
+    const prefetched = buildPlaybackAuthorization({
+      playbackUrl: 'https://media.example.com/video-2-prefetched.mp4',
+    });
+    publishPreparedAuthorization(next.id, prefetched);
+
+    await renderFeedItem(
+      <>
+        <DramaFeedItem video={active} {...baseProps} isActive />
+        <DramaFeedItem video={next} {...baseProps} isActive={false} />
+      </>
+    );
+
+    // The prefetch was ADOPTED, not fetched over the network by this item -
+    // getPlaybackAuthorization is only ever called for the active item.
+    expect(mockGetPlaybackAuthorization).toHaveBeenCalledTimes(1);
+    expect(mockGetPlaybackAuthorization).toHaveBeenCalledWith('video-1');
+    expect(mockGetPlaybackAuthorization).not.toHaveBeenCalledWith('video-2');
+  });
+
+  it('preparation does not grant playback ownership - the inactive item never plays and never becomes the owner', async () => {
+    const active = buildVideo({ id: 'video-1' });
+    const next = buildVideo({ id: 'video-2' });
+    const prefetched = buildPlaybackAuthorization({
+      playbackUrl: 'https://media.example.com/video-2-prefetched.mp4',
+    });
+    publishPreparedAuthorization(next.id, prefetched);
+
+    await renderFeedItem(
+      <>
+        <DramaFeedItem video={active} {...baseProps} isActive />
+        <DramaFeedItem video={next} {...baseProps} isActive={false} />
+      </>
+    );
+
+    const players = playersFor();
+    const playingPlayers = players.filter((player) => player.play.mock.calls.length > 0);
+
+    // Exactly one player ever played (the active item) - the prepared-but-
+    // inactive neighbor holds a real source (see the test above) yet was
+    // never handed ownership and never had play() called. This is the same
+    // structural guarantee that makes a STALE prefetch harmless too: nothing
+    // in the adoption path ever calls acquirePlaybackOwnership - only the
+    // reconciler effect does, and only when `isActive` is true.
+    expect(playingPlayers).toHaveLength(1);
+    expect(currentPlaybackOwnerForTests()).toBe(playingPlayers[0]);
+  });
+
+  it('active item remains the only playing item while a prepared neighbor sits by', async () => {
+    const active = buildVideo({ id: 'video-1' });
+    const next = buildVideo({ id: 'video-2' });
+    publishPreparedAuthorization(
+      next.id,
+      buildPlaybackAuthorization({
+        playbackUrl: 'https://media.example.com/video-2-prefetched.mp4',
+      })
+    );
+
+    await renderFeedItem(
+      <>
+        <DramaFeedItem video={active} {...baseProps} isActive />
+        <DramaFeedItem video={next} {...baseProps} isActive={false} />
+      </>
+    );
+
+    expect(playersFor().filter((player) => player.play.mock.calls.length > 0)).toHaveLength(1);
+  });
+
+  it('next authorization is deduplicated - a prepared item skips its own fetch once it becomes active', async () => {
+    jest.useFakeTimers();
+    try {
+      const active = buildVideo({ id: 'video-1' });
+      const next = buildVideo({ id: 'video-2' });
+      const prefetched = buildPlaybackAuthorization({
+        playbackUrl: 'https://media.example.com/video-2-prefetched.mp4',
+      });
+      publishPreparedAuthorization(next.id, prefetched);
+
+      const { rerender } = await renderFeedItem(
+        <>
+          <DramaFeedItem video={active} {...baseProps} isActive />
+          <DramaFeedItem video={next} {...baseProps} isActive={false} />
+        </>
+      );
+
+      mockGetPlaybackAuthorization.mockClear();
+
+      // The viewer swipes: video-2 becomes active, video-1 does not.
+      await act(async () => {
+        rerender(
+          <>
+            <DramaFeedItem video={active} {...baseProps} isActive={false} />
+            <DramaFeedItem video={next} {...baseProps} isActive />
+          </>
+        );
+      });
+      await act(async () => {
+        await jest.advanceTimersByTimeAsync(TEST_PLAYBACK_AUTH_SETTLE_MS);
+      });
+
+      // No new request for video-2: the adopted grant already satisfied the
+      // activation effect's "already authorized" early return.
+      expect(mockGetPlaybackAuthorization).not.toHaveBeenCalledWith('video-2');
+      expect(playersFor().some((player) => player.play.mock.calls.length > 0)).toBe(true);
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
+  it('a failed/missing next-item preload remains fully recoverable once the item becomes active', async () => {
+    jest.useFakeTimers();
+    try {
+      const active = buildVideo({ id: 'video-1' });
+      const next = buildVideo({ id: 'video-2' });
+
+      // No prefetchedAuthorization at all - the prefetch never resolved
+      // (network error, or simply never fired in time).
+      const { rerender } = await renderFeedItem(
+        <>
+          <DramaFeedItem video={active} {...baseProps} isActive />
+          <DramaFeedItem video={next} {...baseProps} isActive={false} />
+        </>
+      );
+
+      mockGetPlaybackAuthorization.mockClear();
+
+      await act(async () => {
+        rerender(
+          <>
+            <DramaFeedItem video={active} {...baseProps} isActive={false} />
+            <DramaFeedItem video={next} {...baseProps} isActive />
+          </>
+        );
+      });
+      await act(async () => {
+        await jest.advanceTimersByTimeAsync(TEST_PLAYBACK_AUTH_SETTLE_MS);
+      });
+
+      // Falls through to the item's OWN normal, already-robust fetch path -
+      // unchanged by this feature.
+      expect(mockGetPlaybackAuthorization).toHaveBeenCalledWith('video-2');
+      expect(playersFor().some((player) => player.play.mock.calls.length > 0)).toBe(true);
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
+  // PREP-3 (direct registry delivery). The tests above all publish BEFORE
+  // mount, which proves adoption but not the round's actual claim: that
+  // delivery never needs a parent re-render at all. These four prove that
+  // claim directly, against the real registry and the real component - no
+  // mocked `DramaFeedItem`, no Home.
+  it('adopts a registry publish that arrives AFTER mount, with no rerender of any kind in between', async () => {
+    const video = buildVideo();
+    const prefetched = buildPlaybackAuthorization({
+      playbackUrl: `https://media.example.com/${video.id}.mp4`,
+    });
+
+    // Mounted inactive with nothing prepared yet. No `rerender` call exists
+    // anywhere in this test - if adoption required a parent-driven
+    // re-render (the old `preparedByVideoId` prop path), this would never
+    // pick the grant up at all.
+    await renderFeedItem(<DramaFeedItem video={video} {...baseProps} isActive={false} />);
+    await act(async () => {});
+
+    expect(findPlayerByUri(`https://media.example.com/${video.id}.mp4`)).toBeUndefined();
+
+    await act(async () => {
+      publishPreparedAuthorization(video.id, prefetched);
+    });
+    // The adopt effect defers `setPlaybackAuth` by one microtask (the same
+    // `set-state-in-effect` pattern used throughout this codebase) - an
+    // empty `act` flush is this file's own established idiom for settling
+    // it, used identically a few tests above for the pre-mount case.
+    await act(async () => {});
+
+    expect(findPlayerByUri(`https://media.example.com/${video.id}.mp4`)).toBeTruthy();
+  });
+
+  it('a published grant becomes the player source in the notification render itself - no effect or microtask hop', async () => {
+    const video = buildVideo();
+    const prefetched = buildPlaybackAuthorization({
+      playbackUrl: `https://media.example.com/${video.id}.mp4`,
+    });
+
+    await renderFeedItem(<DramaFeedItem video={video} {...baseProps} isActive={false} />);
+    await act(async () => {});
+
+    expect(findPlayerByUri(`https://media.example.com/${video.id}.mp4`)).toBeUndefined();
+
+    // The proof is ORDER on the [RPQA] timeline (rpqa prints through
+    // console.log in dev). `PLAYER_IDENTITY hasSource=true` is logged from a
+    // passive effect; `PLAYBACK_AUTH_ADOPTED` from the adopt effect's
+    // microtask, which runs only after that whole passive flush completes.
+    // With the source derived in the notification render, the player exists
+    // in THAT commit, so its identity log lands before ADOPTED. The old
+    // effect -> microtask -> setState -> second render flow logged it a full
+    // commit AFTER ADOPTED - so this ordering can only hold if adoption is
+    // no longer on the path to the source.
+    const logSpy = jest.spyOn(console, 'log').mockImplementation(() => {});
+
+    try {
+      await act(async () => {
+        publishPreparedAuthorization(video.id, prefetched);
+      });
+      await act(async () => {});
+
+      const timeline = logSpy.mock.calls
+        .map((call) => String(call[0]))
+        .filter((line) => line.includes('[RPQA]') && line.includes(`videoId=${video.id}`));
+      const sourceAssignedAt = timeline.findIndex(
+        (line) => line.includes('PLAYER_IDENTITY') && line.includes('hasSource=true')
+      );
+      const adoptedAt = timeline.findIndex((line) => line.includes('PLAYBACK_AUTH_ADOPTED'));
+
+      expect(sourceAssignedAt).toBeGreaterThanOrEqual(0);
+      expect(adoptedAt).toBeGreaterThanOrEqual(0);
+      expect(sourceAssignedAt).toBeLessThan(adoptedAt);
+    } finally {
+      logSpy.mockRestore();
+    }
+
+    // And the state catch-up adopted the SAME object: one player, never
+    // reconstructed for a second source identity.
+    const { useVideoPlayer } = jest.requireMock<typeof import('expo-video')>('expo-video');
+    const playersForThisUri = new Set(
+      (useVideoPlayer as jest.Mock).mock.calls
+        .map((call, index) => ({ source: call[0] as { uri?: string } | null, index }))
+        .filter(({ source }) => source?.uri === `https://media.example.com/${video.id}.mp4`)
+        .map(({ index }) => (useVideoPlayer as jest.Mock).mock.results[index]?.value)
+    );
+
+    expect(playersForThisUri.size).toBe(1);
+  });
+
+  it('publishing a prepared grant for one video never notifies, or gets adopted by, an unrelated mounted item', async () => {
+    const videoA = buildVideo({ id: 'video-a' });
+    const videoB = buildVideo({ id: 'video-b' });
+    const prefetchedForA = buildPlaybackAuthorization({
+      playbackUrl: 'https://media.example.com/video-a.mp4',
+    });
+
+    await renderFeedItem(
+      <>
+        <DramaFeedItem video={videoA} {...baseProps} isActive={false} />
+        <DramaFeedItem video={videoB} {...baseProps} isActive={false} />
+      </>
+    );
+    await act(async () => {});
+
+    await act(async () => {
+      publishPreparedAuthorization(videoA.id, prefetchedForA);
+    });
+    await act(async () => {});
+
+    // A adopted its own grant...
+    expect(findPlayerByUri('https://media.example.com/video-a.mp4')).toBeTruthy();
+    // ...B was never published to. Checked two ways: the registry itself
+    // never gained an entry under B's id (rules out a publish that
+    // accidentally writes to more than the one target id), and B never
+    // materialized a player (rules out a notify that fires the wrong
+    // listener).
+    expect(getPreparedAuthorization(videoB.id)).toBeUndefined();
+    expect(findPlayerByUri('https://media.example.com/video-b.mp4')).toBeUndefined();
+  });
+
+  it('unmounting a prepared-but-inactive item removes its subscriber - a later publish for its id is a safe no-op', async () => {
+    const video = buildVideo();
+
+    const view = await renderFeedItem(
+      <DramaFeedItem video={video} {...baseProps} isActive={false} />
+    );
+    await act(async () => {});
+
+    expect(videoPreparationRegistrySnapshot().subscribedVideoIdCount).toBe(1);
+
+    // React flushes passive-effect cleanups (which is where the
+    // subscription's unsubscribe function runs) asynchronously - wrapped in
+    // `act` for the same reason this file's other unmount cases are.
+    await act(async () => {
+      view.unmount();
+    });
+
+    expect(videoPreparationRegistrySnapshot().subscribedVideoIdCount).toBe(0);
+
+    // Publishing for an id nobody is listening to anymore must not throw or
+    // warn about a state update on an unmounted component.
+    await act(async () => {
+      publishPreparedAuthorization(
+        video.id,
+        buildPlaybackAuthorization({ playbackUrl: `https://media.example.com/${video.id}.mp4` })
+      );
+    });
+
+    expect(videoPreparationRegistrySnapshot().subscribedVideoIdCount).toBe(0);
+  });
+
+  it('re-rendering an already-adopted item never re-fetches or re-adopts - no duplicate authorization from subscription churn', async () => {
+    const video = buildVideo();
+    const prefetched = buildPlaybackAuthorization({
+      playbackUrl: `https://media.example.com/${video.id}.mp4`,
+    });
+
+    publishPreparedAuthorization(video.id, prefetched);
+
+    const view = await renderFeedItem(
+      <DramaFeedItem video={video} {...baseProps} isActive={false} />
+    );
+    await act(async () => {});
+
+    const player = findPlayerByUri(`https://media.example.com/${video.id}.mp4`);
+
+    expect(player).toBeTruthy();
+
+    // Re-render several times with the SAME video id. `subscribeToOwnPreparation`
+    // is a `useCallback` keyed only on `video.id`, so this never actually
+    // resubscribes - but the invariant holds either way: nothing about
+    // re-rendering may re-fetch (this item is still INACTIVE) or re-adopt
+    // (a second, redundant `setPlaybackAuth`) an already-adopted grant.
+    for (let index = 0; index < 3; index += 1) {
+      await act(async () => {
+        view.rerender(
+          <DramaFeedItem
+            video={video}
+            {...baseProps}
+            isActive={false}
+            isMuted={index % 2 === 0}
+          />
+        );
+      });
+    }
+
+    expect(mockGetPlaybackAuthorization).not.toHaveBeenCalledWith(video.id);
+    // Same player instance survives - no redundant reconstruction from a
+    // second adoption minting a new (but equal-content) authorization
+    // object.
+    expect(findPlayerByUri(`https://media.example.com/${video.id}.mp4`)).toBe(player);
+  });
+
+  // PREP-3 Phase 7 (physical QA, 2026-09-15): `timeUpdateEventInterval` was
+  // set on EVERY player - the inactive items' source-less placeholders too -
+  // and each of those emitted a `timeUpdate` four times a second, each one a
+  // full re-render of the item through expo-video's `useEvent`. Ten mounted
+  // items in lockstep is the periodic fanout measured last round, and it is
+  // what starved the target item's own direct-delivery render. These pin the
+  // gate: only the item that is (or is about to be) playing ticks.
+  function timeUpdateIntervalOf(player: unknown): number | undefined {
+    return (player as { timeUpdateEventInterval?: number }).timeUpdateEventInterval;
+  }
+
+  it('an INACTIVE item never enables timeUpdate events on its player', async () => {
+    const video = buildVideo();
+
+    await renderFeedItem(<DramaFeedItem video={video} {...baseProps} isActive={false} />);
+    await act(async () => {});
+
+    expect(timeUpdateIntervalOf(latestMockPlayer())).toBe(0);
+  });
+
+  it('an ACTIVE item ticks at the position-tracking interval', async () => {
+    const video = buildVideo();
+
+    await renderFeedItem(<DramaFeedItem video={video} {...baseProps} isActive />);
+    await act(async () => {});
+
+    expect(timeUpdateIntervalOf(latestMockPlayer())).toBe(0.25);
+  });
+
+  it('flipping isActive enables and then disables tracking on the SAME player instance', async () => {
+    const video = buildVideo();
+    const view = await renderFeedItem(
+      <DramaFeedItem video={video} {...baseProps} isActive={false} />
+    );
+    await act(async () => {});
+
+    const player = latestMockPlayer();
+
+    expect(timeUpdateIntervalOf(player)).toBe(0);
+
+    await act(async () => {
+      view.rerender(<DramaFeedItem video={video} {...baseProps} isActive />);
+    });
+
+    // Same instance - the gate is applied to the existing player, it never
+    // reconstructs one.
+    expect(latestMockPlayer()).toBe(player);
+    expect(timeUpdateIntervalOf(player)).toBe(0.25);
+
+    await act(async () => {
+      view.rerender(<DramaFeedItem video={video} {...baseProps} isActive={false} />);
+    });
+
+    expect(timeUpdateIntervalOf(player)).toBe(0);
+  });
+
+  it('the imperative desired owner enables tracking before React delivers isActive', async () => {
+    const video = buildVideo();
+
+    await renderFeedItem(<DramaFeedItem video={video} {...baseProps} isActive={false} />);
+    await act(async () => {});
+
+    const player = latestMockPlayer();
+
+    expect(timeUpdateIntervalOf(player)).toBe(0);
+
+    // PERF-2: the feed hands this item playback synchronously; React's
+    // `isActive={true}` lands hundreds of ms later. Position tracking must
+    // follow the handoff, not the late commit.
+    await act(async () => {
+      requestFeedPlaybackHandoff(video.id);
+    });
+
+    expect(timeUpdateIntervalOf(player)).toBe(0.25);
+  });
+
+  // HLS-STARTUP-1 (physical QA, 2026-09-15): expo-video never applies its
+  // own buffer defaults, so every player ran Media3's 50 s forward buffer -
+  // the prepared neighbours and the paused outgoing item included - and the
+  // incoming item's first segment queued behind three or four such fills on
+  // one phone radio. These pin the bound: a non-focused player is capped at
+  // two segments, the focused one keeps Media3's default, and the switch
+  // follows the imperative handoff, not React's late `isActive`.
+  function bufferOptionsOf(player: unknown) {
+    return (player as { bufferOptions?: { preferredForwardBufferDuration?: number; minBufferForPlayback?: number } })
+      .bufferOptions;
+  }
+
+  it('an INACTIVE item bounds its forward buffer to the prepared target', async () => {
+    const video = buildVideo();
+
+    await renderFeedItem(<DramaFeedItem video={video} {...baseProps} isActive={false} />);
+    await act(async () => {});
+
+    expect(bufferOptionsOf(latestMockPlayer())).toEqual({
+      preferredForwardBufferDuration: 8,
+      minBufferForPlayback: 1,
+    });
+  });
+
+  it('an ACTIVE item gets the full focused forward buffer', async () => {
+    const video = buildVideo();
+
+    await renderFeedItem(<DramaFeedItem video={video} {...baseProps} isActive />);
+    await act(async () => {});
+
+    expect(bufferOptionsOf(latestMockPlayer())).toEqual({
+      preferredForwardBufferDuration: 20,
+      minBufferForPlayback: 1,
+    });
+  });
+
+  it('losing focus caps the SAME player in place; regaining it raises the target again', async () => {
+    const video = buildVideo();
+    const view = await renderFeedItem(<DramaFeedItem video={video} {...baseProps} isActive />);
+    await act(async () => {});
+
+    const player = latestMockPlayer();
+
+    expect(bufferOptionsOf(player)?.preferredForwardBufferDuration).toBe(20);
+
+    // The viewer swipes away: the outgoing item must stop filling its
+    // focused target.
+    await act(async () => {
+      view.rerender(<DramaFeedItem video={video} {...baseProps} isActive={false} />);
+    });
+
+    expect(latestMockPlayer()).toBe(player);
+    expect(bufferOptionsOf(player)?.preferredForwardBufferDuration).toBe(8);
+
+    await act(async () => {
+      view.rerender(<DramaFeedItem video={video} {...baseProps} isActive />);
+    });
+
+    expect(bufferOptionsOf(player)?.preferredForwardBufferDuration).toBe(20);
+  });
+
+  it('the imperative desired owner raises the buffer target before React delivers isActive', async () => {
+    const video = buildVideo();
+
+    await renderFeedItem(<DramaFeedItem video={video} {...baseProps} isActive={false} />);
+    await act(async () => {});
+
+    const player = latestMockPlayer();
+
+    expect(bufferOptionsOf(player)?.preferredForwardBufferDuration).toBe(8);
+
+    await act(async () => {
+      requestFeedPlaybackHandoff(video.id);
+    });
+
+    expect(bufferOptionsOf(player)?.preferredForwardBufferDuration).toBe(20);
+  });
+});
+
+describe('PLAYER-LIFECYCLE-1 media source window', () => {
+  // Physical QA, 2026-09-15: after 15 swipes, 15 mounted cells held 15 live
+  // players with 15 HLS sources (11 of them far behind the viewer) and PSS
+  // had climbed from ~790 MB to ~1.17 GB - nothing ever cleared a source.
+  // These pin the retention policy: only N-1 / N / N+1 / N+2 keep a source,
+  // an item outside that window drops its SOURCE but keeps its authorization
+  // and its cell, and re-entry re-derives the source with no new request.
+  beforeEach(() => {
+    resetPlaybackInvariantForTests();
+    resetPlaybackOwnershipForTests();
+    resetVideoPreparationRegistryForTests();
+    resetFeedPlaybackHandoffForTests();
+    resetFeedSourceWindowForTests();
+    jest
+      .spyOn(AppState, 'addEventListener')
+      .mockImplementation((() => ({ remove: jest.fn() })) as never);
+    mockUseEntitlement.mockReturnValue({ isPremium: false, refresh: jest.fn() });
+    mockBottomTabBarHeight.mockReturnValue(56);
+    mockIsHlsPlaybackEnabled.mockReturnValue(true);
+    mockAttachWebHlsEngine.mockReturnValue(null);
+    mockCanPlayHlsInThisRuntime.mockReturnValue(true);
+    (
+      jest.requireMock<typeof import('@/services/demo/demo-mode')>('@/services/demo/demo-mode')
+        .isDemoMode as jest.Mock
+    ).mockReturnValue(false);
+    (
+      jest.requireMock<typeof import('@/services/auth/token-store')>('@/services/auth/token-store')
+        .getTokens as jest.Mock
+    ).mockReturnValue({ accessToken: 'test-access-token', refreshToken: 'test-refresh' });
+    mockGetPlaybackAuthorization.mockImplementation((videoId: string) =>
+      Promise.resolve(
+        buildPlaybackAuthorization({ playbackUrl: `https://media.example.com/${videoId}.mp4` })
+      )
+    );
+  });
+
+  const uriFor = (id: string) => `https://media.example.com/${id}.mp4`;
+
+  function latestPlayerSource(): { uri?: string } | null {
+    const { useVideoPlayer } = jest.requireMock<typeof import('expo-video')>('expo-video');
+    const calls = (useVideoPlayer as jest.Mock).mock.calls;
+
+    return calls[calls.length - 1]?.[0] as { uri?: string } | null;
+  }
+
+  /** Mounts an inactive, already-prepared item (grant adopted from the registry). */
+  async function renderPrepared(id: string) {
+    const video = buildVideo({ id });
+    const grant = buildPlaybackAuthorization({ playbackUrl: uriFor(id) });
+
+    publishPreparedAuthorization(id, grant);
+
+    const view = await renderFeedItem(<DramaFeedItem video={video} {...baseProps} isActive={false} />);
+
+    await act(async () => {});
+
+    return { view, video, grant };
+  }
+
+  it('an item outside the window clears its media source and releases its player, but keeps its cell', async () => {
+    const { view, video } = await renderPrepared('video-2');
+    const prepared = findPlayerByUri(uriFor('video-2'));
+
+    expect(prepared).toBeTruthy();
+
+    // video-2 is N+1 of the viewer: inside the window, untouched.
+    await act(async () => {
+      publishFeedSourceWindow({ activeId: 'video-1', previousId: null, nextIds: ['video-2', 'video-3'] });
+    });
+    expect(latestMockPlayer()).toBe(prepared);
+
+    // The viewer moves far ahead: video-2 falls out.
+    await act(async () => {
+      publishFeedSourceWindow({ activeId: 'video-5', previousId: 'video-4', nextIds: ['video-6', 'video-7'] });
+    });
+
+    // The player was replaced by a source-less placeholder (this is what
+    // releases the native decoder and buffers)...
+    expect(latestMockPlayer()).not.toBe(prepared);
+    expect(latestPlayerSource()).toBeNull();
+    // ...while the React cell and its metadata are untouched.
+    expect(view.getByText(video.title)).toBeTruthy();
+    // And the OUTGOING player was paused on the way out - never left audible.
+    expect(prepared?.pause).toHaveBeenCalled();
+  });
+
+  it('the active item and N-1 / N+1 / N+2 keep their sources; only the far item is cleared', async () => {
+    const ids = ['video-1', 'video-2', 'video-3', 'video-4', 'video-5'];
+    const videos = ids.map((id) => buildVideo({ id }));
+
+    for (const id of ids) {
+      publishPreparedAuthorization(id, buildPlaybackAuthorization({ playbackUrl: uriFor(id) }));
+    }
+
+    const logSpy = jest.spyOn(console, 'log').mockImplementation(() => {});
+
+    try {
+      await renderFeedItem(
+        <>
+          {videos.map((video) => (
+            <DramaFeedItem
+              key={video.id}
+              video={video}
+              {...baseProps}
+              isActive={video.id === 'video-3'}
+            />
+          ))}
+        </>
+      );
+      await act(async () => {});
+
+      // Active = video-3, so the window is video-2 / video-3 / video-4 / video-5.
+      await act(async () => {
+        publishFeedSourceWindow({ activeId: 'video-3', previousId: 'video-2', nextIds: ['video-4', 'video-5'] });
+      });
+
+      const lastSourceEvent = new Map<string, string>();
+
+      for (const call of logSpy.mock.calls) {
+        const match = /\[RPQA\].* (SOURCE_ASSIGNED|SOURCE_CLEARED) videoId=(\S+)/.exec(String(call[0]));
+
+        if (match) {
+          lastSourceEvent.set(match[2], match[1]);
+        }
+      }
+
+      expect(lastSourceEvent.get('video-1')).toBe('SOURCE_CLEARED');
+      for (const id of ['video-2', 'video-3', 'video-4', 'video-5']) {
+        expect(`${id}=${lastSourceEvent.get(id)}`).toBe(`${id}=SOURCE_ASSIGNED`);
+      }
+      expect([...lastSourceEvent.values()].filter((event) => event === 'SOURCE_ASSIGNED')).toHaveLength(4);
+    } finally {
+      logSpy.mockRestore();
+    }
+  });
+
+  it('rapid forward transitions prune every source behind N-1', async () => {
+    const ids = ['video-1', 'video-2', 'video-3', 'video-4', 'video-5', 'video-6', 'video-7'];
+    const videos = ids.map((id) => buildVideo({ id }));
+
+    for (const id of ids) {
+      publishPreparedAuthorization(id, buildPlaybackAuthorization({ playbackUrl: uriFor(id) }));
+    }
+
+    const logSpy = jest.spyOn(console, 'log').mockImplementation(() => {});
+
+    try {
+      await renderFeedItem(
+        <>
+          {videos.map((video) => (
+            <DramaFeedItem key={video.id} video={video} {...baseProps} isActive={false} />
+          ))}
+        </>
+      );
+      await act(async () => {});
+
+      // A -> B -> C -> D, as fast as the feed can publish.
+      for (const active of [1, 2, 3, 4]) {
+        await act(async () => {
+          publishFeedSourceWindow({
+            activeId: ids[active],
+            previousId: ids[active - 1],
+            nextIds: ids.slice(active + 1, active + 3),
+          });
+        });
+      }
+
+      const lastSourceEvent = new Map<string, string>();
+
+      for (const call of logSpy.mock.calls) {
+        const match = /\[RPQA\].* (SOURCE_ASSIGNED|SOURCE_CLEARED) videoId=(\S+)/.exec(String(call[0]));
+
+        if (match) {
+          lastSourceEvent.set(match[2], match[1]);
+        }
+      }
+
+      const sourceBearing = ids.filter((id) => lastSourceEvent.get(id) === 'SOURCE_ASSIGNED');
+
+      expect(sourceBearing).toEqual(['video-4', 'video-5', 'video-6', 'video-7']);
+    } finally {
+      logSpy.mockRestore();
+    }
+  });
+
+  it('backward re-entry restores the source from the retained authorization - no new request', async () => {
+    const { grant } = await renderPrepared('video-2');
+
+    await act(async () => {
+      publishFeedSourceWindow({ activeId: 'video-5', previousId: 'video-4', nextIds: ['video-6', 'video-7'] });
+    });
+    expect(latestPlayerSource()).toBeNull();
+    mockGetPlaybackAuthorization.mockClear();
+
+    // The viewer swipes back until video-2 is N-1 again.
+    await act(async () => {
+      publishFeedSourceWindow({ activeId: 'video-3', previousId: 'video-2', nextIds: ['video-4', 'video-5'] });
+    });
+
+    expect(findPlayerByUri(uriFor('video-2'))).toBeTruthy();
+    expect(latestPlayerSource()?.uri).toBe(grant.playbackUrl);
+    expect(mockGetPlaybackAuthorization).not.toHaveBeenCalled();
+  });
+
+  it('re-entry as a preparation target republishes the still-valid grant, so the window hook issues no request', async () => {
+    const { grant } = await renderPrepared('video-2');
+
+    await act(async () => {
+      publishFeedSourceWindow({ activeId: 'video-5', previousId: 'video-4', nextIds: ['video-6', 'video-7'] });
+    });
+    // What `useFeedPreparationWindow` does when an id leaves its targets.
+    removePreparedAuthorization('video-2');
+    expect(getPreparedAuthorization('video-2')).toBeUndefined();
+
+    // Back in as N+2 of video-0's successor... i.e. a target again.
+    await act(async () => {
+      publishFeedSourceWindow({ activeId: 'video-0', previousId: null, nextIds: ['video-1', 'video-2'] });
+    });
+
+    // The SAME grant object is back in the registry - the hook's settle-time
+    // dedupe (`getPreparedAuthorization`) now finds it and fetches nothing.
+    expect(getPreparedAuthorization('video-2')).toBe(grant);
+    expect(findPlayerByUri(uriFor('video-2'))).toBeTruthy();
+    expect(mockGetPlaybackAuthorization).not.toHaveBeenCalledWith('video-2');
+  });
+
+  it('an expired retained grant is dropped on inactive re-entry and a fresh registry grant is adopted', async () => {
+    jest.useFakeTimers();
+    try {
+      const video = buildVideo({ id: 'video-2' });
+      const stale = buildPlaybackAuthorization({
+        playbackUrl: uriFor('video-2'),
+        expiresAt: new Date(Date.now() + 60 * 60 * 1000).toISOString(),
+      });
+
+      publishPreparedAuthorization('video-2', stale);
+      await renderFeedItem(<DramaFeedItem video={video} {...baseProps} isActive={false} />);
+      await act(async () => {});
+      expect(findPlayerByUri(uriFor('video-2'))).toBeTruthy();
+
+      await act(async () => {
+        publishFeedSourceWindow({ activeId: 'video-5', previousId: 'video-4', nextIds: ['video-6', 'video-7'] });
+      });
+      removePreparedAuthorization('video-2');
+
+      // Two hours pass while the viewer is elsewhere in the feed.
+      jest.setSystemTime(Date.now() + 2 * 60 * 60 * 1000);
+
+      await act(async () => {
+        publishFeedSourceWindow({ activeId: 'video-0', previousId: null, nextIds: ['video-1', 'video-2'] });
+      });
+      await act(async () => {});
+
+      // The dead grant was dropped: no player is derived from its URL...
+      expect(latestPlayerSource()).toBeNull();
+
+      // ...and when the window hook's fresh fetch is published, it is adopted.
+      const fresh = buildPlaybackAuthorization({
+        playbackUrl: 'https://media.example.com/video-2-fresh.mp4',
+        expiresAt: new Date(Date.now() + 60 * 60 * 1000).toISOString(),
+      });
+
+      await act(async () => {
+        publishPreparedAuthorization('video-2', fresh);
+      });
+      await act(async () => {});
+
+      expect(latestPlayerSource()?.uri).toBe(fresh.playbackUrl);
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
+  it('a leave-and-re-enter that lands in one batch never loses the source (no timers, no stale clear)', async () => {
+    const { grant } = await renderPrepared('video-2');
+
+    // Leave and come straight back before React commits in between: the
+    // render only ever sees the LATER window.
+    await act(async () => {
+      publishFeedSourceWindow({ activeId: 'video-5', previousId: 'video-4', nextIds: ['video-6', 'video-7'] });
+      publishFeedSourceWindow({ activeId: 'video-3', previousId: 'video-2', nextIds: ['video-4', 'video-5'] });
+    });
+
+    expect(latestPlayerSource()?.uri).toBe(grant.playbackUrl);
+    expect(findPlayerByUri(uriFor('video-2'))).toBeTruthy();
+  });
+
+  it('a source-less placeholder never inherits the released player\'s "playing" state (dev invariant stays truthful)', async () => {
+    // Physical QA, 2026-09-16: under rapid swipes the paused player was
+    // released before its final playingChange(false) reached JS, so
+    // `useEvent`'s surviving `isPlaying=true` was reported for the
+    // successor placeholder and the two-players invariant fired for a
+    // minute against a player that had no media at all.
+    const { useEvent } = jest.requireMock<typeof import('expo')>('expo');
+    const { video } = await renderPrepared('video-2');
+    const real = findPlayerByUri(uriFor('video-2')) as unknown as { playing: boolean };
+
+    // The real player genuinely plays, and the event state says so.
+    real.playing = true;
+    (useEvent as jest.Mock).mockImplementation(
+      (_player: unknown, eventName: string, defaultValue: unknown) =>
+        eventName === 'playingChange' ? { isPlaying: true } : defaultValue
+    );
+
+    const logSpy = jest.spyOn(console, 'log').mockImplementation(() => {});
+
+    try {
+      await act(async () => {
+        publishFeedSourceWindow({ activeId: 'video-2', previousId: null, nextIds: ['video-3', 'video-4'] });
+      });
+
+      // It leaves the window: released, replaced by a placeholder - while the
+      // survived event state still claims "playing".
+      await act(async () => {
+        publishFeedSourceWindow({ activeId: 'video-9', previousId: 'video-8', nextIds: ['video-10', 'video-11'] });
+      });
+
+      const placeholderLabel = playbackPlayerLabel(latestMockPlayer());
+      const placeholderReports = logSpy.mock.calls
+        .map((call) => String(call[0]))
+        .filter((line) => line.includes(`player=${placeholderLabel}`) && line.includes('PLAYING_CHANGE_'));
+
+      expect(placeholderReports.length).toBeGreaterThan(0);
+      expect(placeholderReports.every((line) => line.includes('PLAYING_CHANGE_FALSE'))).toBe(true);
+      expect(video.id).toBe('video-2');
+    } finally {
+      logSpy.mockRestore();
+      (useEvent as jest.Mock).mockImplementation(
+        (_player: unknown, _eventName: string, defaultValue: unknown) => defaultValue
+      );
+    }
+  });
+
+  it('an item rendered outside any feed (no window ever published) is unbounded and keeps its source', async () => {
+    const { video } = await renderPrepared('video-2');
+
+    await act(async () => {
+      publishFeedSourceWindow({ activeId: null, previousId: null, nextIds: [] });
+    });
+
+    expect(findPlayerByUri(uriFor(video.id))).toBeTruthy();
+    expect(latestPlayerSource()?.uri).toBe(uriFor(video.id));
+  });
+});
+
 describe('auto clear display on idle', () => {
   const KEBAB_TEST_ID = 'feed-item-playback-settings';
   const SURFACE_TEST_ID = 'feed-item-clear-display-surface';
@@ -6429,6 +8172,17 @@ describe('auto clear display on idle', () => {
     jest.useFakeTimers();
     resetPlaybackInvariantForTests();
     resetPlaybackOwnershipForTests();
+    // The swipe cases below rely on no desired owner being set; a handoff
+    // requested by an earlier describe's last test would otherwise gate B.
+    resetFeedPlaybackHandoffForTests();
+    // ...and on no source window being published, for the same reason: a
+    // window left behind by the lifecycle describe would rank these items
+    // OUTSIDE and strip their sources.
+    resetFeedSourceWindowForTests();
+    // ...and on an empty preparation registry: the lifecycle describe
+    // publishes grants for 'video-2', which the swipe cases below expect to
+    // AUTHORIZE, not adopt.
+    resetVideoPreparationRegistryForTests();
     jest
       .spyOn(AppState, 'addEventListener')
       .mockImplementation((() => ({ remove: jest.fn() })) as never);

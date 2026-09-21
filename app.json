@@ -83,6 +83,13 @@
     "experiments": {
       "typedRoutes": true,
       "reactCompiler": true
-    }
+    },
+    "extra": {
+      "router": {},
+      "eas": {
+        "projectId": "38f72a24-0255-47e8-9070-bb5ab37b8299"
+      }
+    },
+    "owner": "mcnasia"
   }
 }

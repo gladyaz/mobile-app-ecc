@@ -12,11 +12,13 @@ import {
 } from 'react-native';
 
 import { ConfirmDialog } from '@/components/confirm-dialog';
+import { getAccountDeletionUrl } from '@/constants/legal';
 import { FontFamily, Palette, Radius } from '@/constants/theme';
 import { ApiError } from '@/services/api/client';
 import { deleteMyAccount } from '@/services/auth/account-deletion-service';
 import { listAuthIdentities } from '@/services/auth/provider-auth-service';
 import { exportMyData } from '@/services/export/export-service';
+import { openExternalUrl } from '@/services/links/open-external-url';
 import { clearPersistedProgressForIdentity } from '@/stores/series-progress';
 import { useAuth } from '@/stores/auth';
 import { clearPersistedInteractionsForIdentity } from '@/stores/video-interactions';
@@ -180,6 +182,49 @@ export default function AccountDataScreen() {
       isActive = false;
     };
   }, []);
+
+  /**
+   * The published web deletion page, and the failure state of trying to open
+   * it.
+   *
+   * THE PASSWORDLESS BRANCH USED TO BE PROSE AND NOTHING ELSE. It told a viewer
+   * to "hubungi dukungan lewat alamat email di halaman Kebijakan Privasi" - go
+   * find an email address, somewhere, on a legal document - which is two hops
+   * away from the thing they asked for and not an action at all. App Store
+   * Review guideline 5.1.1(v) requires an app that supports account creation to
+   * let deletion be STARTED from inside the app, and a sentence is not a start.
+   *
+   * So the branch now carries a real control. What it deliberately does NOT do
+   * is pretend: the copy says the request is completed on the web page, because
+   * that is what happens. `POST /users/me/deletion` requires the current
+   * password and this account has none; docs/api-contract.md records that the
+   * honest in-app fix "needs a verified-provider reauthentication flow, which
+   * does not exist". Until it does, the truthful action is a request, and the
+   * button says so.
+   *
+   * `undefined` when the build has no deletion URL. That cannot be invented
+   * here - a button opening a 404 is worse than prose - so the branch falls
+   * back to explaining. `npm run release:preflight:ios` blocks a production
+   * build in that state precisely so it never reaches a viewer.
+   */
+  const accountDeletionUrl = getAccountDeletionUrl();
+  const [deletionPageError, setDeletionPageError] = useState<string | null>(null);
+
+  const handleOpenDeletionPage = useCallback(async () => {
+    if (!accountDeletionUrl) {
+      return;
+    }
+
+    setDeletionPageError(null);
+
+    const wasOpened = await openExternalUrl(accountDeletionUrl);
+
+    if (!wasOpened) {
+      // Never silent: a control that does nothing when tapped is the exact
+      // dead end this branch was rewritten to remove.
+      setDeletionPageError('Tautan tidak bisa dibuka di perangkat ini.');
+    }
+  }, [accountDeletionUrl]);
 
   const [deletePassword, setDeletePassword] = useState('');
   const [isDeleteSubmitted, setIsDeleteSubmitted] = useState(false);
@@ -373,12 +418,50 @@ export default function AccountDataScreen() {
             /* No password on this account, so the in-app path cannot succeed.
                Saying so is the whole point: the alternative is a form that
                takes an input, sends it, and reports a wrong password to
-               somebody who never set one. */
-            <Text style={styles.sectionCaption} testID="delete-account-unavailable">
-              Akun ini masuk tanpa password, sehingga penghapusan akun belum bisa dilakukan
-              langsung dari aplikasi. Hubungi dukungan lewat alamat email di halaman Kebijakan
-              Privasi untuk meminta penghapusan akun.
-            </Text>
+               somebody who never set one. What follows the explanation is the
+               route that CAN succeed. */
+            <View style={styles.deletionFallback} testID="delete-account-unavailable">
+              <Text style={styles.sectionCaption}>
+                Akun ini masuk tanpa password, jadi penghapusan tidak bisa diselesaikan langsung
+                di aplikasi. Ajukan lewat halaman penghapusan akun - akunmu dihapus setelah
+                permintaan itu diproses.
+              </Text>
+
+              {accountDeletionUrl ? (
+                <Pressable
+                  accessibilityRole="link"
+                  onPress={() => {
+                    void handleOpenDeletionPage();
+                  }}
+                  style={({ pressed }) => [
+                    styles.dangerButton,
+                    styles.dangerLinkButton,
+                    pressed && styles.buttonPressed,
+                  ]}
+                  testID="delete-account-open-web-form">
+                  <Text style={styles.dangerButtonText}>Ajukan Penghapusan Akun</Text>
+                  <SymbolView
+                    name={{ ios: 'arrow.up.right', android: 'open_in_new', web: 'open_in_new' }}
+                    size={14}
+                    tintColor={Palette.error}
+                  />
+                </Pressable>
+              ) : (
+                /* No published page to point at. Explaining beats a button
+                   that opens nothing; the iOS preflight blocks a production
+                   build that reaches this state. */
+                <Text style={styles.sectionCaption}>
+                  Halaman penghapusan akun belum tersedia di versi ini. Hubungi dukungan lewat
+                  halaman Kebijakan Privasi untuk meminta penghapusan akun.
+                </Text>
+              )}
+
+              {deletionPageError ? (
+                <Text style={styles.errorText} testID="delete-account-open-web-form-error">
+                  {deletionPageError}
+                </Text>
+              ) : null}
+            </View>
           )}
         </View>
       </ScrollView>
@@ -566,6 +649,22 @@ const styles = StyleSheet.create({
     fontSize: 13.5,
     fontFamily: FontFamily.bold,
     color: Palette.error,
+  },
+  /**
+   * The passwordless branch is its own block, so the card's own `gap` no
+   * longer separates the explanation from the action - this restores it.
+   */
+  deletionFallback: {
+    gap: 12,
+  },
+  /**
+   * `dangerButton` centres a single label. This adds the row layout the
+   * leaves-the-app arrow needs, without changing the in-app delete button
+   * that has no icon.
+   */
+  dangerLinkButton: {
+    flexDirection: 'row',
+    gap: 8,
   },
   buttonPressed: {
     opacity: 0.75,

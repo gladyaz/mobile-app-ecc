@@ -148,6 +148,7 @@ describe('ProfileScreen legal links', () => {
     'EXPO_PUBLIC_PRIVACY_POLICY_URL',
     'EXPO_PUBLIC_TERMS_URL',
     'EXPO_PUBLIC_ACCOUNT_DELETION_URL',
+    'EXPO_PUBLIC_SUPPORT_URL',
   ] as const;
   const saved = new Map<string, string | undefined>();
 
@@ -186,5 +187,28 @@ describe('ProfileScreen legal links', () => {
     expect(getByTestId('profile-legal-privacy')).toBeTruthy();
     expect(queryByTestId('profile-legal-terms')).toBeNull();
     expect(queryByTestId('profile-legal-deletion')).toBeNull();
+    expect(queryByTestId('profile-legal-support')).toBeNull();
+  });
+
+  it('renders the support row when the build has a support page', async () => {
+    // App Review expects reachable support contact information, and a viewer
+    // whose account cannot be deleted in-app needs somewhere to go that is not
+    // a legal document.
+    process.env.EXPO_PUBLIC_SUPPORT_URL = 'https://example.com/support';
+
+    const { getByTestId } = await render(<ProfileScreen />);
+
+    expect(getByTestId('profile-legal-support')).toBeTruthy();
+  });
+
+  it('renders the section for a support URL alone', async () => {
+    // The section is gated on `hasAnyLegalUrl`. If that ignored the support
+    // URL, a build that published only a support page would render no section
+    // and the row would be unreachable.
+    process.env.EXPO_PUBLIC_SUPPORT_URL = 'https://example.com/support';
+
+    const { getByTestId } = await render(<ProfileScreen />);
+
+    expect(getByTestId('profile-legal-section')).toBeTruthy();
   });
 });

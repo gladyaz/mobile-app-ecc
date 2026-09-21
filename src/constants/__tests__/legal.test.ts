@@ -1,6 +1,7 @@
 import {
   getAccountDeletionUrl,
   getPrivacyPolicyUrl,
+  getSupportUrl,
   getTermsUrl,
   hasAnyLegalUrl,
 } from '@/constants/legal';
@@ -9,6 +10,7 @@ const KEYS = [
   'EXPO_PUBLIC_PRIVACY_POLICY_URL',
   'EXPO_PUBLIC_TERMS_URL',
   'EXPO_PUBLIC_ACCOUNT_DELETION_URL',
+  'EXPO_PUBLIC_SUPPORT_URL',
 ] as const;
 
 const saved = new Map<string, string | undefined>();
@@ -40,6 +42,7 @@ describe('legal URLs', () => {
     expect(getPrivacyPolicyUrl()).toBeUndefined();
     expect(getTermsUrl()).toBeUndefined();
     expect(getAccountDeletionUrl()).toBeUndefined();
+    expect(getSupportUrl()).toBeUndefined();
     expect(hasAnyLegalUrl()).toBe(false);
   });
 
@@ -49,6 +52,31 @@ describe('legal URLs', () => {
     expect(getPrivacyPolicyUrl()).toBe('https://example.com/privacy');
     expect(hasAnyLegalUrl()).toBe(true);
   });
+
+  it('returns a configured support URL', () => {
+    process.env.EXPO_PUBLIC_SUPPORT_URL = 'https://example.com/support';
+
+    expect(getSupportUrl()).toBe('https://example.com/support');
+  });
+
+  it('counts a support URL on its own as something to render', () => {
+    // `hasAnyLegalUrl` gates the whole section. If it ignored the support URL,
+    // a build that published only a support page would render no section and
+    // the row would be unreachable.
+    process.env.EXPO_PUBLIC_SUPPORT_URL = 'https://example.com/support';
+
+    expect(hasAnyLegalUrl()).toBe(true);
+  });
+
+  it.each(['http://example.com/support', '/support', 'not a url', ''])(
+    'rejects the support URL %p rather than rendering a row that opens nothing',
+    (value) => {
+      process.env.EXPO_PUBLIC_SUPPORT_URL = value;
+
+      expect(getSupportUrl()).toBeUndefined();
+      expect(hasAnyLegalUrl()).toBe(false);
+    }
+  );
 
   it.each(['http://example.com/privacy', '/privacy', 'example.com/privacy', 'not a url', ''])(
     'rejects %p rather than rendering a row that opens nothing',

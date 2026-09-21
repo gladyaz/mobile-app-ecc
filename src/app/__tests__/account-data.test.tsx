@@ -6,6 +6,7 @@ import { ApiError } from '@/services/api/client';
 import { deleteMyAccount } from '@/services/auth/account-deletion-service';
 import { listAuthIdentities } from '@/services/auth/provider-auth-service';
 import { exportMyData } from '@/services/export/export-service';
+import { openExternalUrl } from '@/services/links/open-external-url';
 import { clearPersistedProgressForIdentity } from '@/stores/series-progress';
 import { clearPersistedInteractionsForIdentity } from '@/stores/video-interactions';
 import type { UserExport } from '@/types/export';
@@ -24,6 +25,7 @@ jest.mock('@/stores/auth', () => ({
 jest.mock('@/services/auth/account-deletion-service');
 jest.mock('@/services/auth/provider-auth-service');
 jest.mock('@/services/export/export-service');
+jest.mock('@/services/links/open-external-url');
 jest.mock('@/stores/video-interactions');
 jest.mock('@/stores/series-progress');
 
@@ -50,6 +52,10 @@ const mockedClearInteractions = clearPersistedInteractionsForIdentity as jest.Mo
 const mockedClearProgress = clearPersistedProgressForIdentity as jest.MockedFunction<
   typeof clearPersistedProgressForIdentity
 >;
+const mockedOpenExternalUrl = openExternalUrl as jest.MockedFunction<typeof openExternalUrl>;
+
+/** The published web deletion page a production build carries. */
+const ACCOUNT_DELETION_URL = 'https://example.com/delete-account';
 
 function buildExport(overrides?: Partial<UserExport>): UserExport {
   return {
@@ -90,6 +96,7 @@ beforeEach(() => {
   mockedClearInteractions.mockResolvedValue(undefined);
   mockedClearProgress.mockResolvedValue(undefined);
   mockedDeleteMyAccount.mockResolvedValue(undefined);
+  mockedOpenExternalUrl.mockResolvedValue(true);
   // Most cases here are about an ordinary email+password account, which is the
   // only kind V1 can create. The cases that pin the passwordless behaviour
   // override this.
@@ -460,6 +467,99 @@ describe('AccountDataScreen - deletion is only offered where it can succeed', ()
     await waitFor(() => expect(getByTestId('delete-account-unavailable')).toBeTruthy());
     expect(queryByTestId('delete-account-password-input')).toBeNull();
     expect(queryByTestId('delete-account-submit')).toBeNull();
+  });
+});
+
+describe('AccountDataScreen - passwordless deletion fallback', () => {
+  // App Store Review guideline 5.1.1(v) requires deletion to be STARTABLE
+  // inside the app. This branch used to be prose telling the viewer to find an
+  // email address on the privacy policy page, which is not a start.
+  const savedDeletionUrl = process.env.EXPO_PUBLIC_ACCOUNT_DELETION_URL;
+
+  beforeEach(() => {
+    mockedListAuthIdentities.mockResolvedValue([buildIdentity('google')]);
+    process.env.EXPO_PUBLIC_ACCOUNT_DELETION_URL = ACCOUNT_DELETION_URL;
+  });
+
+  afterEach(() => {
+    if (savedDeletionUrl === undefined) {
+      delete process.env.EXPO_PUBLIC_ACCOUNT_DELETION_URL;
+    } else {
+      process.env.EXPO_PUBLIC_ACCOUNT_DELETION_URL = savedDeletionUrl;
+    }
+  });
+
+  it('offers a tappable action, not only an explanation', async () => {
+    const { getByTestId } = await render(<AccountDataScreen />);
+
+    await waitFor(() => expect(getByTestId('delete-account-open-web-form')).toBeTruthy());
+  });
+
+  it('opens the published deletion page when that action is pressed', async () => {
+    const { getByTestId } = await render(<AccountDataScreen />);
+
+    await waitFor(() => expect(getByTestId('delete-account-open-web-form')).toBeTruthy());
+
+    await act(async () => {
+      fireEvent.press(getByTestId('delete-account-open-web-form'));
+    });
+
+    expect(mockedOpenExternalUrl).toHaveBeenCalledWith(ACCOUNT_DELETION_URL);
+  });
+
+  it('never calls the in-app deletion endpoint from this branch', async () => {
+    // The backend would answer INVALID_CREDENTIALS for an account with no
+    // password, and the screen would render that as a wrong-password message to
+    // somebody who never set one. The fallback must not reach it at all.
+    const { getByTestId } = await render(<AccountDataScreen />);
+
+    await waitFor(() => expect(getByTestId('delete-account-open-web-form')).toBeTruthy());
+
+    await act(async () => {
+      fireEvent.press(getByTestId('delete-account-open-web-form'));
+    });
+
+    expect(mockedDeleteMyAccount).not.toHaveBeenCalled();
+  });
+
+  it('reports a failure to open rather than appearing to have worked', async () => {
+    // A control that does nothing when tapped is the exact dead end this branch
+    // was rewritten to remove.
+    mockedOpenExternalUrl.mockResolvedValue(false);
+
+    const { getByTestId } = await render(<AccountDataScreen />);
+
+    await waitFor(() => expect(getByTestId('delete-account-open-web-form')).toBeTruthy());
+
+    await act(async () => {
+      fireEvent.press(getByTestId('delete-account-open-web-form'));
+    });
+
+    await waitFor(() =>
+      expect(getByTestId('delete-account-open-web-form-error')).toBeTruthy()
+    );
+  });
+
+  it('explains instead of rendering a button when the build has no deletion page', async () => {
+    // A button that opens a 404 is worse than prose. The iOS preflight blocks a
+    // production build in this state, so it is a development-only shape.
+    delete process.env.EXPO_PUBLIC_ACCOUNT_DELETION_URL;
+
+    const { getByTestId, queryByTestId } = await render(<AccountDataScreen />);
+
+    await waitFor(() => expect(getByTestId('delete-account-unavailable')).toBeTruthy());
+    expect(queryByTestId('delete-account-open-web-form')).toBeNull();
+  });
+
+  it('rejects a non-https deletion URL rather than opening it', async () => {
+    // `constants/legal.ts` accepts only absolute https. An http page would be a
+    // cleartext hop for an account-deletion request.
+    process.env.EXPO_PUBLIC_ACCOUNT_DELETION_URL = 'http://example.com/delete-account';
+
+    const { getByTestId, queryByTestId } = await render(<AccountDataScreen />);
+
+    await waitFor(() => expect(getByTestId('delete-account-unavailable')).toBeTruthy());
+    expect(queryByTestId('delete-account-open-web-form')).toBeNull();
   });
 
   it('keeps deletion available when the identity lookup itself fails', async () => {

@@ -1,12 +1,12 @@
 import { LinearGradient } from 'expo-linear-gradient';
 import { router } from 'expo-router';
 import { SymbolView } from 'expo-symbols';
-import * as WebBrowser from 'expo-web-browser';
-import { Alert, Linking, Pressable, StyleSheet, Text, View } from 'react-native';
+import { Alert, Pressable, StyleSheet, Text, View } from 'react-native';
 
 import {
   getAccountDeletionUrl,
   getPrivacyPolicyUrl,
+  getSupportUrl,
   getTermsUrl,
   hasAnyLegalUrl,
 } from '@/constants/legal';
@@ -17,6 +17,7 @@ import {
 } from '@/services/ads/consent-gate';
 import { isInternalScreenEnabled } from '@/services/debug/internal-screens';
 import { isDemoMode } from '@/services/demo/demo-mode';
+import { openExternalUrl } from '@/services/links/open-external-url';
 import { resetAllPersistedState } from '@/services/storage/local-storage';
 import { useAuth } from '@/stores/auth';
 import { LANGUAGE_LABELS, LANGUAGES } from '@/services/i18n/translations';
@@ -25,19 +26,19 @@ import { useToast } from '@/stores/toast';
 import { useVideoInteractions } from '@/stores/video-interactions';
 
 /**
- * Links to the app's public legal pages.
+ * Links to the app's public support and legal pages.
  *
  * Rendered ONLY for the URLs a build actually has. Google Play requires a
  * privacy policy for an app that collects account data and serves ads, and a
- * web account-deletion page reachable without installing the app - but none of
- * those pages exists yet, and a row that opens a 404 is worse than no row. See
- * constants/legal.ts; publishing the pages is a configuration step, not a code
- * change.
+ * web account-deletion page reachable without installing the app; App Store
+ * Review additionally expects reachable support contact information. A row that
+ * opens a 404 is worse than no row, so each one appears only when its page has
+ * been published. See constants/legal.ts; publishing the pages is a
+ * configuration step, not a code change.
  *
- * `openBrowserAsync` rather than `Linking.openURL`: it keeps the viewer inside
- * the app in a system browser sheet they can dismiss back to where they were,
- * instead of handing them off to a separate browser app and losing the
- * session's place.
+ * The browser-opening itself lives in `services/links/open-external-url.ts`,
+ * because `app/account-data.tsx` now offers the account-deletion page too and
+ * both surfaces must keep the same fallback behaviour.
  */
 function LegalLinks() {
   const { t } = useTranslation();
@@ -55,31 +56,30 @@ function LegalLinks() {
     return null;
   }
 
+  // Support sits ABOVE the deletion request on purpose: it is the row that can
+  // still help, and the one below it ends an account. Ordering the destructive
+  // affordance last is the same reasoning the Data & Privacy screen applies to
+  // its own danger zone.
   const rows = [
     { key: 'privacy', label: t('profile.privacyPolicy'), url: getPrivacyPolicyUrl() },
     { key: 'terms', label: t('profile.termsOfService'), url: getTermsUrl() },
+    { key: 'support', label: t('profile.support'), url: getSupportUrl() },
     { key: 'deletion', label: t('profile.deleteAccountHelp'), url: getAccountDeletionUrl() },
   ].filter((row): row is { key: string; label: string; url: string } => Boolean(row.url));
 
   /**
-   * Opens an external page, and says so when it cannot.
+   * Says so when a link cannot be opened.
    *
-   * `openBrowserAsync` REJECTS on a device with no browser exposing a Custom
-   * Tabs service, or none matching the https VIEW intent - stripped OEM images,
-   * managed profiles, a viewer who disabled Chrome. Discarding that rejection
-   * turns a legally-required link into a row that silently does nothing when
-   * tapped, which is the same dead-end shape this release is removing
-   * elsewhere. Fall back to the system browser, and only then admit failure.
+   * The fallback chain itself is `openExternalUrl`'s job; what stays here is
+   * the only part that needs this component's context - the translated toast.
+   * A `false` result must never be discarded: that would turn a
+   * legally-required row into one that silently does nothing when tapped.
    */
   const openExternal = async (url: string) => {
-    try {
-      await WebBrowser.openBrowserAsync(url);
-    } catch {
-      try {
-        await Linking.openURL(url);
-      } catch {
-        showToast(t('profile.linkUnavailable'));
-      }
+    const wasOpened = await openExternalUrl(url);
+
+    if (!wasOpened) {
+      showToast(t('profile.linkUnavailable'));
     }
   };
 

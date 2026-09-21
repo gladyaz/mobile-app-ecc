@@ -1,6 +1,6 @@
 {
   "expo": {
-    "name": "Red Panda",
+    "name": "Red Panda Drama",
     "slug": "mobile-app-ecc",
     "version": "1.0.0",
     "orientation": "default",
@@ -9,7 +9,12 @@
     "userInterfaceStyle": "automatic",
     "ios": {
       "icon": "./assets/expo.icon",
-      "bundleIdentifier": "com.spark.redpanda"
+      "bundleIdentifier": "com.spark.redpanda",
+      "buildNumber": "1",
+      "supportsTablet": false,
+      "infoPlist": {
+        "ITSAppUsesNonExemptEncryption": false
+      }
     },
     "android": {
       "adaptiveIcon": {

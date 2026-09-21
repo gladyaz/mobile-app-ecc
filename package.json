@@ -58,7 +58,8 @@
     "typecheck": "tsc --noEmit",
     "typecheck:fresh-checkout": "bash ./scripts/check-fresh-checkout-typecheck.sh",
     "release:preflight": "node ./scripts/check-release-android.js",
-    "dev:check-api": "node ./scripts/check-dev-api-host.js"
+    "dev:check-api": "node ./scripts/check-dev-api-host.js",
+    "release:preflight:ios": "node ./scripts/check-release-ios.js"
   },
   "private": true,
   "jest": {

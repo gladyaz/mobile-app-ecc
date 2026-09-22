@@ -13,9 +13,12 @@ import {
   logout as logoutRequest,
   register as registerRequest,
 } from '@/services/auth/auth-service';
+import { signInWithApple } from '@/services/auth/apple-sign-in';
+import type { AppleSignInResult } from '@/services/auth/apple-sign-in-contract';
 import { signInWithGoogle, signOutFromGoogle } from '@/services/auth/google-sign-in';
 import type { GoogleSignInResult } from '@/services/auth/google-sign-in-contract';
 import {
+  loginWithAppleIdentityToken,
   loginWithGoogleIdToken,
   verifyWhatsAppOtp,
 } from '@/services/auth/provider-auth-service';
@@ -74,6 +77,25 @@ export type GoogleLoginOutcome =
   | { readonly status: 'unconfigured'; readonly developerMessage: string }
   | { readonly status: 'failed'; readonly reason: string };
 
+/**
+ * What an Apple button press produced, from the app's point of view.
+ *
+ * Same contract as `GoogleLoginOutcome` - every branch is an EXPECTED outcome
+ * that leaves the viewer signed out without anything having gone wrong
+ * technically, while a genuine failure (the backend rejecting the token, the
+ * network being down) is THROWN so both paths surface through one catch.
+ *
+ * NO `unconfigured` BRANCH. Apple has nothing to configure at runtime - see
+ * `apple-sign-in-contract.ts`. A build either carries the entitlement or the
+ * native availability check reports `unsupported`, and there is no third
+ * state for an env var to describe.
+ */
+export type AppleLoginOutcome =
+  | { readonly status: 'success' }
+  | { readonly status: 'cancelled' }
+  | { readonly status: 'unsupported' }
+  | { readonly status: 'failed'; readonly reason: string };
+
 type AuthContextValue = {
   readonly isAuthenticated: boolean;
   readonly isHydrated: boolean;
@@ -96,6 +118,10 @@ type AuthContextValue = {
   /** Runs the native Google sheet, then exchanges the resulting ID token
    * for a Short Drama session. See `GoogleLoginOutcome`. */
   readonly loginWithGoogle: () => Promise<GoogleLoginOutcome>;
+  /** Runs the native Sign in with Apple sheet, then exchanges the resulting
+   * identity token AND its raw nonce for a Red Panda session. See
+   * `AppleLoginOutcome`. */
+  readonly loginWithApple: () => Promise<AppleLoginOutcome>;
   /**
    * Final step of the WhatsApp OTP flow: verifies the code against the
    * challenge started by `provider-auth-service.startWhatsAppOtp`. The
@@ -340,6 +366,47 @@ export function AuthProvider({ children }: PropsWithChildren) {
   }, [adoptSession]);
 
   /**
+   * Sign in with Apple, end to end: native sheet -> identity token + raw
+   * nonce -> backend exchange -> ordinary Red Panda session.
+   *
+   * BOTH HALVES OF THE CREDENTIAL ARE FORWARDED, and neither is persisted.
+   * The identity token is the signed assertion; the raw nonce is the
+   * preimage that binds it to THIS attempt. `provider-auth-service.ts`
+   * trades the pair for the backend's own access/refresh pair, and only that
+   * pair reaches `adoptSession`.
+   *
+   * `fullName` is forwarded when Apple supplied it - which is the first
+   * authorization and never again. It is passed straight through rather than
+   * stored here: the backend writes it as the new account's display name at
+   * creation only, so a later sign-in without it cannot blank anything.
+   */
+  const loginWithApple = useCallback(async (): Promise<AppleLoginOutcome> => {
+    if (isDemoMode()) {
+      // Reported as an outcome rather than thrown, matching the Google path.
+      return { status: 'unsupported' };
+    }
+
+    const result: AppleSignInResult = await signInWithApple();
+
+    if (result.status !== 'success') {
+      return result;
+    }
+
+    // Any failure below (network, rejected token, nonce mismatch, backend
+    // down) THROWS, so the screen reports a real failure instead of a silent
+    // no-op.
+    await adoptSession(
+      await loginWithAppleIdentityToken({
+        identityToken: result.identityToken,
+        rawNonce: result.rawNonce,
+        fullName: result.fullName,
+      })
+    );
+
+    return { status: 'success' };
+  }, [adoptSession]);
+
+  /**
    * Final step of the WhatsApp OTP flow. The challenge is started by
    * `provider-auth-service.startWhatsAppOtp` from the phone step; this
    * verifies the code against the same NUMBER and adopts whatever session
@@ -391,10 +458,20 @@ export function AuthProvider({ children }: PropsWithChildren) {
       login,
       registerWithEmail,
       loginWithGoogle,
+      loginWithApple,
       loginWithWhatsApp,
       logout,
     }),
-    [isHydrated, login, loginWithGoogle, loginWithWhatsApp, logout, registerWithEmail, user]
+    [
+      isHydrated,
+      login,
+      loginWithApple,
+      loginWithGoogle,
+      loginWithWhatsApp,
+      logout,
+      registerWithEmail,
+      user,
+    ]
   );
 
   return <AuthContext.Provider value={contextValue}>{children}</AuthContext.Provider>;

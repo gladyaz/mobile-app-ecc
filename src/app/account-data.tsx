@@ -1,6 +1,6 @@
 import { router } from 'expo-router';
 import { SymbolView } from 'expo-symbols';
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   ActivityIndicator,
   Pressable,
@@ -15,8 +15,14 @@ import { ConfirmDialog } from '@/components/confirm-dialog';
 import { getAccountDeletionUrl } from '@/constants/legal';
 import { FontFamily, Palette, Radius } from '@/constants/theme';
 import { ApiError } from '@/services/api/client';
-import { deleteMyAccount } from '@/services/auth/account-deletion-service';
-import { listAuthIdentities } from '@/services/auth/provider-auth-service';
+import {
+  deleteMyAccount,
+  fetchDeletionMethods,
+  type DeletionProof,
+  type DeletionProofMethod,
+} from '@/services/auth/account-deletion-service';
+import { signInWithApple } from '@/services/auth/apple-sign-in';
+import { signInWithGoogle } from '@/services/auth/google-sign-in';
 import { exportMyData } from '@/services/export/export-service';
 import { openExternalUrl } from '@/services/links/open-external-url';
 import { clearPersistedProgressForIdentity } from '@/stores/series-progress';
@@ -54,28 +60,58 @@ function describeExportError(error: unknown): string {
 }
 
 /**
- * Maps the three distinct backend failure modes for account deletion to
- * three distinct, actionable messages - a wrong password, a privileged
- * (non-"user") account, and a rate limit are different situations for the
- * user and must never collapse into one generic "something went wrong"
- * message. A 400 (malformed confirmation payload) can never actually occur
- * from this screen - `deleteMyAccount()` always sends the literal boolean
- * `true` - so it falls into the generic fallback below along with any other
- * unexpected failure (network, 500, etc.).
+ * Maps each distinct backend failure mode for account deletion to its own
+ * actionable message. A wrong password, a provider token that did not verify,
+ * the RIGHT provider account but the wrong one, a privileged account and a
+ * rate limit are five different situations for the viewer and must never
+ * collapse into one generic "something went wrong".
+ *
+ * A 400 (malformed confirmation payload) can never occur from this screen -
+ * `deleteMyAccount()` always sends the literal boolean `true` - so it falls
+ * into the generic fallback along with any other unexpected failure.
  */
-function describeDeleteAccountError(error: unknown, wasSignInMethodUnknown = false): string {
+function describeDeleteAccountError(error: unknown, wasMethodLookupUnknown = false): string {
   if (error instanceof ApiError && error.code === 'INVALID_CREDENTIALS') {
     // The backend returns this code both for a genuinely wrong password AND
     // for an account that has no password at all. Normally the screen has
-    // already ruled the second case out by reading the account's identities,
-    // so naming the password is correct. When that lookup FAILED, the form was
-    // shown on an assumption, and the same code no longer distinguishes the
-    // two - so the copy must not assert which one happened.
-    return wasSignInMethodUnknown
-      ? 'Penghapusan akun gagal. Jika kamu masuk lewat Google atau WhatsApp, akun ini tidak ' +
-          'punya password dan belum bisa dihapus dari aplikasi - hubungi dukungan. Jika kamu ' +
-          'punya password, pastikan password yang kamu masukkan benar.'
+    // already ruled the second case out by asking
+    // `GET /users/me/deletion/methods`, so naming the password is correct.
+    // When that lookup FAILED, the form was shown on an assumption and the
+    // same code no longer distinguishes the two - so the copy must not assert
+    // which one happened.
+    return wasMethodLookupUnknown
+      ? 'Penghapusan akun gagal. Kalau kamu masuk lewat Google atau Apple, akun ini tidak ' +
+          'punya password - tutup halaman ini lalu buka lagi supaya aplikasi bisa menawarkan ' +
+          'cara yang benar. Kalau kamu punya password, pastikan password yang kamu masukkan benar.'
       : 'Password saat ini salah.';
+  }
+
+  if (
+    error instanceof ApiError &&
+    (error.code === 'INVALID_APPLE_TOKEN' || error.code === 'INVALID_GOOGLE_TOKEN')
+  ) {
+    // The credential itself did not verify. One generic message per provider
+    // is all the backend permits - it deliberately does not say whether the
+    // token was expired, wrongly signed, or missing its nonce binding.
+    return error.code === 'INVALID_APPLE_TOKEN'
+      ? 'Apple tidak bisa memverifikasi akun itu. Coba lagi.'
+      : 'Google tidak bisa memverifikasi akun itu. Coba lagi.';
+  }
+
+  if (error instanceof ApiError && error.code === 'ACCOUNT_DELETION_PROOF_MISMATCH') {
+    // Nothing is wrong with the credential - it is simply the wrong one. This
+    // is the message a viewer with two Apple/Google accounts needs, and it is
+    // exactly why the backend keeps this code distinct from the two above.
+    return 'Akun yang kamu pakai untuk konfirmasi bukan akun yang terhubung ke Red Panda ini. ' +
+      'Masuk dengan akun yang benar, lalu coba lagi.';
+  }
+
+  if (error instanceof ApiError && error.code === 'ACCOUNT_DELETION_METHOD_UNAVAILABLE') {
+    // Should be unreachable now that the screen asks which methods are
+    // available first - but a screen left open while a provider is switched
+    // off server-side is always possible.
+    return 'Cara konfirmasi itu sudah tidak bisa dipakai untuk akun ini. Tutup halaman ini lalu ' +
+      'buka lagi untuk melihat pilihan yang tersedia.';
   }
 
   if (error instanceof ApiError && error.code === 'ACCOUNT_DELETION_FORBIDDEN') {
@@ -87,6 +123,128 @@ function describeDeleteAccountError(error: unknown, wasSignInMethodUnknown = fal
   }
 
   return 'Gagal menghapus akun. Periksa koneksi kamu dan coba lagi.';
+}
+
+/**
+ * The proof methods this SCREEN can actually collect, in the order it
+ * prefers them.
+ *
+ * WHATSAPP IS DELIBERATELY ABSENT. The backend implements a WhatsApp
+ * deletion proof and `account-deletion-service.ts` exposes the call, but
+ * this build does not OFFER WhatsApp as a login method at all
+ * (`provider-availability.ts`: the deployed server answers every WhatsApp
+ * route with 503), so an account whose only proof is WhatsApp cannot exist
+ * here in practice, and building a code-entry flow for it would be UI for a
+ * method nobody can reach. If such an account somehow appears, it falls
+ * through to the web page below - which is honest - rather than to a form
+ * that cannot work.
+ *
+ * ORDER IS A PREFERENCE, NOT A RANKING OF STRENGTH. Password comes first
+ * because it needs no sheet, no network round-trip to a provider, and no
+ * context switch out of the app; Apple before Google only because on the
+ * platform where both exist, Apple is the one-tap option.
+ */
+const SUPPORTED_DELETION_METHODS = ['password', 'apple', 'google'] as const;
+
+/**
+ * The subset of `DeletionProofMethod` this screen renders a form for.
+ * Narrower than the service's union on purpose - see the table above.
+ */
+type DeletionMethod = (typeof SUPPORTED_DELETION_METHODS)[number];
+
+/**
+ * What each method is called in the one language this screen speaks.
+ *
+ * Hardcoded Indonesian, matching the rest of this file rather than the
+ * `t()`-based screens - account-data.tsx has never been wired to
+ * `stores/language`, and introducing i18n for three words here would leave
+ * the surrounding paragraphs inconsistent with them.
+ */
+const DELETION_METHOD_LABELS: Readonly<Record<DeletionMethod, string>> = {
+  password: 'Password',
+  apple: 'Apple',
+  google: 'Google',
+};
+
+/**
+ * The outcome of trying to collect a deletion proof: either a credential
+ * ready to send, or a reason it could not be obtained.
+ *
+ * A RETURNED RESULT RATHER THAN A setState CALL, and that is what lets this
+ * live outside the component: the function performs no React work at all, so
+ * it is an ordinary async function that can be reasoned about (and, if it ever
+ * needs to be, tested) without rendering anything. The earlier version was a
+ * `useCallback` that called `setDeleteError` itself, which the React Compiler
+ * correctly refused to memoize.
+ */
+type DeletionProofOutcome =
+  | { readonly status: 'ready'; readonly proof: DeletionProof }
+  | { readonly status: 'aborted'; readonly message: string };
+
+/**
+ * Obtains the credential for `method`.
+ *
+ * THE PROVIDER SHEET RUNS AFTER THE CONFIRMATION DIALOG, NOT BEFORE - see the
+ * call site in `handleConfirmDelete`. The viewer must meet the
+ * irreversibility warning before being asked to authenticate, not after:
+ * being sent through Apple's or Google's sheet and only then told "this
+ * permanently deletes everything" would be asking for consent in the wrong
+ * order. It also means a cancelled sheet aborts a deletion the viewer had
+ * already confirmed, which is the safe direction.
+ */
+async function collectDeletionProof(
+  method: DeletionMethod | null,
+  currentPassword: string
+): Promise<DeletionProofOutcome> {
+  if (method === 'password') {
+    return { status: 'ready', proof: { method: 'password', currentPassword } };
+  }
+
+  if (method === 'apple') {
+    const result = await signInWithApple();
+
+    if (result.status !== 'success') {
+      return {
+        status: 'aborted',
+        message:
+          result.status === 'cancelled'
+            ? 'Penghapusan dibatalkan.'
+            : 'Apple tidak bisa memverifikasi akun itu. Coba lagi.',
+      };
+    }
+
+    return {
+      status: 'ready',
+      proof: {
+        method: 'apple',
+        identityToken: result.identityToken,
+        rawNonce: result.rawNonce,
+      },
+    };
+  }
+
+  if (method === 'google') {
+    const result = await signInWithGoogle();
+
+    if (result.status !== 'success') {
+      return {
+        status: 'aborted',
+        message:
+          result.status === 'cancelled'
+            ? 'Penghapusan dibatalkan.'
+            : 'Google tidak bisa memverifikasi akun itu. Coba lagi.',
+      };
+    }
+
+    return { status: 'ready', proof: { method: 'google', idToken: result.idToken } };
+  }
+
+  // Defensive: the submit button is not rendered when there is no active
+  // method, so this is unreachable from the UI.
+  return {
+    status: 'aborted',
+    message: 'Akun ini tidak punya cara yang bisa diverifikasi untuk menghapus akun.',
+  };
 }
 
 export default function AccountDataScreen() {
@@ -119,61 +277,73 @@ export default function AccountDataScreen() {
 
   // ---- Delete my account ----
   /**
-   * Whether this account can actually complete an in-app deletion.
+   * WHICH PROOFS THIS ACCOUNT CAN PRODUCE, asked of the server rather than
+   * guessed from the identity list.
    *
-   * `POST /users/me/deletion` requires the current password and fails closed
-   * with INVALID_CREDENTIALS for an account that has none - and
-   * docs/api-contract.md states outright that "the Data & Privacy screen
-   * should not offer deletion as if it will work for such an account". Before
-   * this check it did exactly that: a Google-only or WhatsApp-only account got
-   * a password field, and the backend's refusal was rendered as "Password saat
-   * ini salah." - telling a viewer they mistyped a password they never had.
+   * ===================== WHAT THIS REPLACES, AND WHY =====================
    *
-   * The signal is the presence of an `email` identity, because an email
-   * identity is inseparable from `User.passwordHash` (see the note on
-   * LinkableAuthProviderId in types/auth.ts).
+   * This screen used to ask `GET /auth/identities`, look for an `email`
+   * identity, and treat its presence as "has a password". That was a
+   * reasonable proxy when `POST /users/me/deletion` accepted only a password,
+   * and it fixed a real defect: before it, a Google-only account got a
+   * password field and the backend's refusal rendered as "Password saat ini
+   * salah." to somebody who had never set one.
    *
-   * `null` means "not known yet". The password form is not rendered on a
-   * guess in either direction: showing it too eagerly reproduces the lie, and
-   * hiding it too eagerly takes deletion away from an account that has it.
+   * But the proxy answered the wrong question. The backend now verifies a
+   * proof APPROPRIATE TO THE IDENTITY - a fresh Google ID token, a fresh
+   * nonce-bound Apple identity token, a WhatsApp deletion code - so a
+   * passwordless account is no longer undeletable, and inferring "no password
+   * therefore no in-app deletion" would keep sending those accounts to the web
+   * page for no reason.
+   *
+   * `GET /users/me/deletion/methods` answers the real question, and answers
+   * something no client-side inference could: whether the SERVER currently has
+   * that provider enabled. A Google-only account on a Google-disabled server
+   * genuinely has no usable proof, and only the server knows that.
+   *
+   * `null` means "not asked yet". Nothing is rendered on a guess in either
+   * direction - showing a form too eagerly reproduces the old lie, hiding it
+   * too eagerly takes deletion away from an account that has it.
    */
-  const [hasPasswordCredential, setHasPasswordCredential] = useState<boolean | null>(null);
-  const [isLoadingIdentities, setIsLoadingIdentities] = useState(true);
+  const [availableMethods, setAvailableMethods] = useState<
+    readonly DeletionProofMethod[] | null
+  >(null);
+  const [isLoadingMethods, setIsLoadingMethods] = useState(true);
   /**
-   * Set when the identity lookup never succeeded, so the password form below is
-   * being shown on a fail-SAFE assumption rather than on a known answer.
+   * Set when the methods lookup never succeeded, so what is rendered below is
+   * a fail-SAFE assumption rather than a known answer.
    *
-   * It matters because the assumption can be wrong in exactly the direction
-   * this screen was fixed to stop being wrong: a passwordless account whose
-   * lookup failed still gets the form, submits, and the backend answers
-   * INVALID_CREDENTIALS - which would otherwise render as "Password saat ini
-   * salah." to somebody who never had a password. Knowing the answer was a
-   * guess lets that case say what actually happened.
+   * It matters because the assumption can be wrong in the direction this
+   * screen exists to stop being wrong: a passwordless account whose lookup
+   * failed still gets the password form, submits, and the backend answers
+   * `ACCOUNT_DELETION_METHOD_UNAVAILABLE`. Knowing the answer was a guess lets
+   * that case say what actually happened instead of blaming a password.
    */
-  const [didIdentityLookupFail, setDidIdentityLookupFail] = useState(false);
+  const [didMethodLookupFail, setDidMethodLookupFail] = useState(false);
 
   useEffect(() => {
     let isActive = true;
 
     void (async () => {
       try {
-        const identities = await listAuthIdentities();
+        const methods = await fetchDeletionMethods();
 
         if (isActive) {
-          setHasPasswordCredential(identities.some((identity) => identity.provider === 'email'));
+          setAvailableMethods(methods);
         }
       } catch {
         // Fail SAFE, not closed: a failed lookup must not remove a viewer's
-        // ability to delete their own account. The password path still refuses
-        // correctly on the server if it turns out there is no password, and the
-        // explanatory copy below covers that case.
+        // ability to delete their own account. Assuming `password` keeps the
+        // pre-existing behaviour for the overwhelmingly common case, the
+        // server still refuses correctly if this account has none, and
+        // `didMethodLookupFail` makes that refusal legible.
         if (isActive) {
-          setHasPasswordCredential(true);
-          setDidIdentityLookupFail(true);
+          setAvailableMethods(['password']);
+          setDidMethodLookupFail(true);
         }
       } finally {
         if (isActive) {
-          setIsLoadingIdentities(false);
+          setIsLoadingMethods(false);
         }
       }
     })();
@@ -226,25 +396,62 @@ export default function AccountDataScreen() {
     }
   }, [accountDeletionUrl]);
 
+  /**
+   * The methods this screen can offer, in its own preference order.
+   *
+   * MEMOIZED, and not merely as an optimization: `handleRequestDelete` and
+   * `handleConfirmDelete` both close over `activeMethod`, which is derived
+   * from this array. A fresh array every render gives those callbacks an
+   * unstable dependency, and the React Compiler then refuses to preserve
+   * their memoization at all (`react-hooks/preserve-manual-memoization`).
+   */
+  const orderedMethods = useMemo(
+    () =>
+      SUPPORTED_DELETION_METHODS.filter((method) =>
+        (availableMethods ?? []).includes(method)
+      ),
+    [availableMethods]
+  );
+
   const [deletePassword, setDeletePassword] = useState('');
   const [isDeleteSubmitted, setIsDeleteSubmitted] = useState(false);
   const [isDeleteConfirmVisible, setIsDeleteConfirmVisible] = useState(false);
   const [isDeleting, setIsDeleting] = useState(false);
   const [deleteError, setDeleteError] = useState<string | null>(null);
+  /**
+   * Which method the viewer has chosen, or `null` to mean "whichever this
+   * account prefers". Resolved rather than defaulted into state, so a lookup
+   * that resolves after first render cannot leave a stale selection behind.
+   */
+  const [chosenMethod, setChosenMethod] = useState<DeletionMethod | null>(null);
+
+  const activeMethod: DeletionMethod | null = useMemo(
+    () =>
+      chosenMethod && orderedMethods.includes(chosenMethod)
+        ? chosenMethod
+        : (orderedMethods[0] ?? null),
+    [chosenMethod, orderedMethods]
+  );
 
   const deletePasswordError =
-    isDeleteSubmitted && !deletePassword ? 'Password saat ini wajib diisi' : null;
+    isDeleteSubmitted && activeMethod === 'password' && !deletePassword
+      ? 'Password saat ini wajib diisi'
+      : null;
 
   const handleRequestDelete = useCallback(() => {
     setIsDeleteSubmitted(true);
 
-    if (!deletePassword) {
+    // Only the password method has something to validate before the warning.
+    // A provider proof is collected AFTER the viewer confirms - see
+    // `handleConfirmDelete` for why that ordering matters.
+    if (activeMethod === 'password' && !deletePassword) {
       return;
     }
 
     setDeleteError(null);
     setIsDeleteConfirmVisible(true);
-  }, [deletePassword]);
+  }, [activeMethod, deletePassword]);
+
 
   const handleConfirmDelete = useCallback(async () => {
     setIsDeleting(true);
@@ -258,7 +465,19 @@ export default function AccountDataScreen() {
     const deletedUserId = user?.id;
 
     try {
-      await deleteMyAccount(deletePassword);
+      const outcome = await collectDeletionProof(activeMethod, deletePassword);
+
+      if (outcome.status === 'aborted') {
+        // The dialog closes so the viewer can read the reason and decide
+        // again, rather than sitting behind a modal that now says nothing
+        // useful.
+        setDeleteError(outcome.message);
+        setIsDeleteConfirmVisible(false);
+
+        return;
+      }
+
+      await deleteMyAccount(outcome.proof);
 
       // Deletion succeeded: the account no longer exists, so every token
       // this device holds for it is now dead, AND any locally-cached
@@ -282,11 +501,11 @@ export default function AccountDataScreen() {
       await logout();
       router.replace('/login');
     } catch (error) {
-      setDeleteError(describeDeleteAccountError(error, didIdentityLookupFail));
+      setDeleteError(describeDeleteAccountError(error, didMethodLookupFail));
     } finally {
       setIsDeleting(false);
     }
-  }, [deletePassword, didIdentityLookupFail, logout, user]);
+  }, [activeMethod, deletePassword, didMethodLookupFail, logout, user]);
 
   if (!isHydrated || !isAuthenticated) {
     return null;
@@ -382,28 +601,80 @@ export default function AccountDataScreen() {
             tidak dapat dipulihkan.
           </Text>
 
-          {isLoadingIdentities ? (
+          {isLoadingMethods ? (
             <Text style={styles.sectionCaption} testID="delete-account-loading">
-              Memeriksa metode masukmu...
+              Memeriksa cara konfirmasi untuk akunmu...
             </Text>
-          ) : hasPasswordCredential ? (
+          ) : activeMethod ? (
             <>
-              <View style={styles.field}>
-                <Text style={styles.label}>Password Saat Ini</Text>
-                <TextInput
-                  editable={!isDeleting}
-                  onChangeText={setDeletePassword}
-                  placeholder="••••••••"
-                  placeholderTextColor={Palette.textMuted}
-                  secureTextEntry
-                  style={[styles.input, deletePasswordError && styles.inputError]}
-                  testID="delete-account-password-input"
-                  value={deletePassword}
-                />
-                {deletePasswordError ? (
-                  <Text style={styles.errorText}>{deletePasswordError}</Text>
-                ) : null}
-              </View>
+              {/* Shown only when the account genuinely has a choice. A single
+                  method needs no picker - one disabled-looking chip would be
+                  furniture, and this screen is already the most alarming one
+                  in the app. */}
+              {orderedMethods.length > 1 ? (
+                <View style={styles.methodPicker} testID="delete-account-method-picker">
+                  <Text style={styles.label}>Konfirmasi dengan</Text>
+                  <View style={styles.methodChips}>
+                    {orderedMethods.map((method) => (
+                      <Pressable
+                        accessibilityLabel={`Konfirmasi dengan ${DELETION_METHOD_LABELS[method]}`}
+                        accessibilityRole="button"
+                        accessibilityState={{ selected: method === activeMethod }}
+                        disabled={isDeleting}
+                        key={method}
+                        onPress={() => {
+                          setChosenMethod(method);
+                          setDeleteError(null);
+                          setIsDeleteSubmitted(false);
+                        }}
+                        style={({ pressed }) => [
+                          styles.methodChip,
+                          method === activeMethod && styles.methodChipActive,
+                          pressed && styles.buttonPressed,
+                        ]}
+                        testID={`delete-account-method-${method}`}>
+                        <Text
+                          style={[
+                            styles.methodChipText,
+                            method === activeMethod && styles.methodChipTextActive,
+                          ]}>
+                          {DELETION_METHOD_LABELS[method]}
+                        </Text>
+                      </Pressable>
+                    ))}
+                  </View>
+                </View>
+              ) : null}
+
+              {activeMethod === 'password' ? (
+                <View style={styles.field}>
+                  <Text style={styles.label}>Password Saat Ini</Text>
+                  <TextInput
+                    editable={!isDeleting}
+                    onChangeText={setDeletePassword}
+                    placeholder="••••••••"
+                    placeholderTextColor={Palette.textMuted}
+                    secureTextEntry
+                    style={[styles.input, deletePasswordError && styles.inputError]}
+                    testID="delete-account-password-input"
+                    value={deletePassword}
+                  />
+                  {deletePasswordError ? (
+                    <Text style={styles.errorText}>{deletePasswordError}</Text>
+                  ) : null}
+                </View>
+              ) : (
+                /* A provider account has no password to type, so the input is
+                   replaced by a sentence saying what pressing the button will
+                   actually do. Naming the step up front is what keeps the
+                   provider sheet from feeling like an unexplained
+                   interruption mid-deletion. */
+                <Text style={styles.sectionCaption} testID="delete-account-provider-hint">
+                  Akun ini masuk lewat {DELETION_METHOD_LABELS[activeMethod]}. Setelah kamu
+                  mengonfirmasi, kami akan meminta kamu masuk sekali lagi dengan{' '}
+                  {DELETION_METHOD_LABELS[activeMethod]} untuk memastikan ini benar-benar kamu.
+                </Text>
+              )}
 
               <Pressable
                 accessibilityRole="button"
@@ -415,16 +686,16 @@ export default function AccountDataScreen() {
               </Pressable>
             </>
           ) : (
-            /* No password on this account, so the in-app path cannot succeed.
-               Saying so is the whole point: the alternative is a form that
-               takes an input, sends it, and reports a wrong password to
-               somebody who never set one. What follows the explanation is the
-               route that CAN succeed. */
+            /* No proof this client can collect - either the server offered
+               none at all (e.g. a provider switched off server-side), or the
+               only one it offered is WhatsApp, which this build does not
+               present. Saying so and pointing at the route that CAN succeed
+               beats a form that takes an input and then refuses it. */
             <View style={styles.deletionFallback} testID="delete-account-unavailable">
               <Text style={styles.sectionCaption}>
-                Akun ini masuk tanpa password, jadi penghapusan tidak bisa diselesaikan langsung
-                di aplikasi. Ajukan lewat halaman penghapusan akun - akunmu dihapus setelah
-                permintaan itu diproses.
+                Untuk saat ini aplikasi belum bisa memverifikasi cara masukmu, jadi penghapusan
+                tidak bisa diselesaikan langsung di sini. Ajukan lewat halaman penghapusan akun -
+                akunmu dihapus setelah permintaan itu diproses.
               </Text>
 
               {accountDeletionUrl ? (
@@ -654,6 +925,41 @@ const styles = StyleSheet.create({
    * The passwordless branch is its own block, so the card's own `gap` no
    * longer separates the explanation from the action - this restores it.
    */
+  /**
+   * The "confirm with" picker, shown only when an account has more than one
+   * verifiable method. Sits above the input it changes, so the label and the
+   * field below always read as one instruction.
+   */
+  methodPicker: {
+    gap: 8,
+  },
+  methodChips: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    gap: 8,
+  },
+  methodChip: {
+    paddingHorizontal: 14,
+    paddingVertical: 8,
+    borderRadius: Radius.xl,
+    borderWidth: 1,
+    borderColor: Palette.border,
+    backgroundColor: Palette.surface,
+  },
+  // Selection is carried by BOTH the border and the text colour, never by
+  // colour alone - the same rule the rest of the app follows for state.
+  methodChipActive: {
+    borderColor: Palette.primary,
+    backgroundColor: Palette.surfaceMuted,
+  },
+  methodChipText: {
+    fontFamily: FontFamily.medium,
+    fontSize: 13,
+    color: Palette.textSecondary,
+  },
+  methodChipTextActive: {
+    color: Palette.text,
+  },
   deletionFallback: {
     gap: 12,
   },

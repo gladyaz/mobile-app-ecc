@@ -1,3 +1,4 @@
+import { isAppleSignInSupported } from '@/services/auth/apple-sign-in';
 import { isGoogleSignInConfigured, isGoogleSignInSupported } from '@/services/auth/google-sign-in';
 import { isDemoMode } from '@/services/demo/demo-mode';
 
@@ -69,10 +70,41 @@ export function isGoogleLoginOffered(): boolean {
  * no provider at all. Kept here so the login screen asks one module the whole
  * question instead of assembling the answer from three.
  */
+/**
+ * Sign in with Apple is offered on iOS, and only on iOS.
+ *
+ * NO CONFIGURATION CHECK, UNLIKE GOOGLE, and the asymmetry is real rather
+ * than an oversight. Google sign-in needs project-specific client IDs
+ * inlined at build time, so a build can genuinely be "Google-capable" or not
+ * and `isGoogleSignInConfigured()` is the difference. Apple needs no such
+ * value: the audience is the app's own bundle ID and the capability travels
+ * as an ENTITLEMENT in the binary. There is nothing an env var could tell us
+ * that the entitlement does not already decide.
+ *
+ * THIS IS THE COARSE, SYNCHRONOUS HALF. It answers for the PLATFORM, which is
+ * what a screen needs to decide whether to even ask the real question. The
+ * authoritative per-DEVICE answer is `isAppleSignInAvailable()` in the
+ * adapter - it is asynchronous because Apple's own check is, and it accounts
+ * for the OS version. The login screen awaits that before rendering the
+ * button, so a device on an iOS too old for Sign in with Apple is never
+ * offered it.
+ *
+ * WHY THE BUTTON IS NOT ON ANDROID. Apple's own guidance is that Sign in with
+ * Apple appears where it can work; `expo-apple-authentication` supports iOS
+ * only. Rendering it on Android would be a control that cannot succeed - the
+ * exact dead end `isWhatsAppLoginOffered` exists to avoid for WhatsApp. Note
+ * that this says nothing about DISPLAYING an existing Apple identity: an
+ * account that linked Apple on an iPhone still shows that method in Account
+ * Security on Android (see `AUTH_PROVIDER_IDS` in types/auth.ts).
+ */
+export function isAppleLoginOffered(): boolean {
+  return isAppleSignInSupported();
+}
+
 export function isAnyProviderLoginOffered(): boolean {
   if (isDemoMode()) {
     return false;
   }
 
-  return isGoogleLoginOffered() || isWhatsAppLoginOffered();
+  return isGoogleLoginOffered() || isWhatsAppLoginOffered() || isAppleLoginOffered();
 }

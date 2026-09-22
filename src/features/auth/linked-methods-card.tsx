@@ -8,8 +8,10 @@ import {
   describeIdentityLinkError,
   describeUnlinkError,
 } from '@/features/auth/provider-error-messages';
+import { isAppleSignInSupported, signInWithApple } from '@/services/auth/apple-sign-in';
 import { signInWithGoogle } from '@/services/auth/google-sign-in';
 import {
+  linkAppleIdentity,
   linkGoogleIdentity,
   listAuthIdentities,
   unlinkAuthIdentity,
@@ -23,7 +25,27 @@ const PROVIDER_LABEL_KEYS: Record<AuthProviderId, TranslationKey> = {
   email: 'authMethods.email',
   google: 'authMethods.google',
   whatsapp: 'authMethods.whatsapp',
+  apple: 'authMethods.apple',
 };
+
+/**
+ * Providers whose LINK control this platform can actually drive.
+ *
+ * Apple is the only one that varies, and the distinction it forces is worth
+ * stating plainly: an Apple identity is always DISPLAYED (the row, its
+ * identifier, its "Terhubung" status, and its unlink button all work on
+ * Android and web), but it can only be ADDED on iOS, because obtaining the
+ * credential needs the native sheet.
+ *
+ * Getting this wrong in either direction is a real bug. Hiding the row off
+ * iOS would under-count the account's methods and let the UI offer to unlink
+ * a viewer's genuine last way in. Offering the LINK button off iOS would be a
+ * control that cannot succeed - the dead end
+ * `services/auth/provider-availability.ts` exists to prevent.
+ */
+function canLinkProviderHere(provider: LinkableAuthProviderId): boolean {
+  return provider === 'apple' ? isAppleSignInSupported() : true;
+}
 
 /**
  * The account-linking surface: which of the three login methods are
@@ -154,6 +176,50 @@ export function LinkedMethodsCard() {
     }
   }, [adoptIdentities, showToast, t]);
 
+  /**
+   * Apple linking: the SAME native sheet the login screen uses, producing the
+   * same one-shot identity token AND its raw nonce - but exchanged at the LINK
+   * route, which attaches the Apple identity to the session already in hand
+   * instead of issuing a new one. Neither value is persisted here either.
+   *
+   * `fullName` is deliberately NOT forwarded. Apple would supply it on a
+   * first authorization, but linking must not rename an account that already
+   * has a name from another provider or from registration - and the backend
+   * ignores it on this route for the same reason (see
+   * `AuthIdentityService.linkApple`). Sending it anyway would make the
+   * client's intent disagree with the server's behaviour.
+   */
+  const handleLinkApple = useCallback(async () => {
+    setBusyProvider('apple');
+    setActionError(null);
+
+    try {
+      const result = await signInWithApple();
+
+      if (result.status === 'cancelled') {
+        return;
+      }
+
+      if (result.status !== 'success') {
+        setActionError(t('login.appleUnavailable'));
+
+        return;
+      }
+
+      adoptIdentities(
+        await linkAppleIdentity({
+          identityToken: result.identityToken,
+          rawNonce: result.rawNonce,
+        })
+      );
+      showToast(t('authMethods.linkSuccess'));
+    } catch (error) {
+      setActionError(t(describeIdentityLinkError(error, 'apple')));
+    } finally {
+      setBusyProvider(null);
+    }
+  }, [adoptIdentities, showToast, t]);
+
   const handleWhatsAppLinked = useCallback(
     (identities: readonly AuthIdentitySummary[]) => {
       adoptIdentities(identities);
@@ -173,9 +239,15 @@ export function LinkedMethodsCard() {
         return;
       }
 
+      if (provider === 'apple') {
+        void handleLinkApple();
+
+        return;
+      }
+
       setIsLinkingWhatsApp(true);
     },
-    [handleLinkGoogle]
+    [handleLinkApple, handleLinkGoogle]
   );
 
   const describeStatus = useCallback(
@@ -250,7 +322,7 @@ export function LinkedMethodsCard() {
                     <Text style={styles.unlinkButtonText}>{t('authMethods.unlink')}</Text>
                   )}
                 </Pressable>
-              ) : row.canLink ? (
+              ) : row.canLink && canLinkProviderHere(row.provider as LinkableAuthProviderId) ? (
                 <Pressable
                   accessibilityLabel={`${t('authMethods.link')} ${t(PROVIDER_LABEL_KEYS[row.provider])}`}
                   accessibilityRole="button"

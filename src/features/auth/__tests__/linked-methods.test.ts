@@ -47,9 +47,14 @@ describe('canUnlinkAuthMethod (local fallback guard)', () => {
   it('does not let an unknown provider prop up the "more than one left" count', () => {
     // A provider this client cannot render must not make the last usable
     // method look safe to remove.
+    //
+    // This used to use 'apple' as the stand-in for "unknown". Apple is a
+    // REAL provider now, so the guard is exercised with a provider that is
+    // genuinely outside the union - otherwise the test would silently stop
+    // testing anything the day the union grew.
     const identities = [
       identity('email'),
-      identity('apple' as AuthIdentitySummary['provider']),
+      identity('passkey' as AuthIdentitySummary['provider']),
     ];
 
     expect(canUnlinkAuthMethod(identities, 'email')).toBe(false);
@@ -60,8 +65,8 @@ describe('buildAuthMethodRows', () => {
   it('returns one row per supported provider, linked or not', () => {
     const rows = buildAuthMethodRows([identity('email', { identifier: 'j***@example.com' })]);
 
-    expect(rows.map((row) => row.provider)).toEqual(['email', 'google', 'whatsapp']);
-    expect(rows.map((row) => row.isLinked)).toEqual([true, false, false]);
+    expect(rows.map((row) => row.provider)).toEqual(['email', 'google', 'whatsapp', 'apple']);
+    expect(rows.map((row) => row.isLinked)).toEqual([true, false, false, false]);
   });
 
   it('carries the backend identifier for a linked method and null otherwise', () => {
@@ -123,9 +128,14 @@ describe('buildAuthMethodRows', () => {
   it('offers a link control for every unlinked provider except email', () => {
     const rows = buildAuthMethodRows([identity('email')]);
 
+    // Apple is linkable in the DOMAIN sense, which is what this pure module
+    // answers. Whether the BUTTON is drawn is a platform question answered by
+    // `linked-methods-card.tsx`'s `canLinkProviderHere` - deliberately not
+    // here, so this rule stays testable without a platform mock.
     expect(rows.filter((row) => row.canLink).map((row) => row.provider)).toEqual([
       'google',
       'whatsapp',
+      'apple',
     ]);
   });
 
@@ -158,11 +168,32 @@ describe('buildAuthMethodRows', () => {
   });
 
   it('drops a provider the app does not support instead of rendering an unknown row', () => {
+    // 'passkey' stands in for a provider a future backend might return that
+    // this client has never heard of. (This test used to use 'apple' for
+    // that role; Apple is supported now and gets a real row below.)
     const rows = buildAuthMethodRows([
       identity('email'),
-      identity('apple' as AuthIdentitySummary['provider'], { identifier: 'a***@icloud.com' }),
+      identity('passkey' as AuthIdentitySummary['provider'], { identifier: 'a***@example.com' }),
     ]);
 
-    expect(rows.map((row) => row.provider)).toEqual(['email', 'google', 'whatsapp']);
+    expect(rows.map((row) => row.provider)).toEqual(['email', 'google', 'whatsapp', 'apple']);
+  });
+
+  it('renders a linked Apple identity as its own row, with the identifier the server sent', () => {
+    // The counterpart of the test above: Apple is no longer the "unknown"
+    // case, so its own row has to be asserted somewhere. A Private Relay
+    // address is the realistic identifier here.
+    const rows = buildAuthMethodRows([
+      identity('apple', { identifier: 'abc123@privaterelay.appleid.com' }),
+    ]);
+
+    const apple = rows.find((row) => row.provider === 'apple');
+
+    expect(apple?.isLinked).toBe(true);
+    expect(apple?.identifier).toBe('abc123@privaterelay.appleid.com');
+    // The only method on the account, so it is both the only way in and not
+    // removable - the lockout guard applies to Apple exactly as to Google.
+    expect(apple?.isOnlyMethod).toBe(true);
+    expect(apple?.canUnlink).toBe(false);
   });
 });

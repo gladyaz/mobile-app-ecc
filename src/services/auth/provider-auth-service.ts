@@ -75,6 +75,78 @@ export async function loginWithGoogleIdToken(idToken: string): Promise<AuthRespo
 }
 
 /**
+ * What `services/auth/apple-sign-in.ts` produced and this module forwards.
+ * Declared here rather than imported from the adapter so the service layer
+ * carries no dependency on a platform-resolved module.
+ */
+export type AppleCredential = {
+  readonly identityToken: string;
+  readonly rawNonce: string;
+  /** First authorization only; absent on every sign-in after it. */
+  readonly fullName?: string;
+};
+
+/**
+ * Exchanges an Apple identity token (obtained natively by
+ * `services/auth/apple-sign-in.ts`) for a normal Red Panda session.
+ * `POST /auth/apple`.
+ *
+ * BOTH HALVES OF THE CREDENTIAL ARE SENT, and neither is optional. The token
+ * is the signed assertion; the raw nonce is the preimage of a hash Apple
+ * signed INTO that token, and the backend rejects the pair unless
+ * SHA-256(rawNonce) equals the token's `nonce` claim. Sending the token alone
+ * would be sending an assertion with nothing binding it to this attempt.
+ * Neither value is persisted - both are one-shot, exactly like the Google ID
+ * token.
+ *
+ * `fullName` is sent ONLY when Apple supplied it, which is the first
+ * authorization and never again. It is a display string: the backend writes
+ * it as the new account's name at creation and at no other moment, so
+ * omitting it on a repeat sign-in cannot blank an existing name. There is
+ * deliberately no `email` field - the backend reads the address out of the
+ * verified token, and accepting a client-supplied one would let a caller
+ * influence the account-collision check.
+ *
+ * Answers 200 whether it signed in or signed up; the status deliberately does
+ * not vary by outcome, because a varying one would be an account-existence
+ * oracle.
+ *
+ * Error codes: "INVALID_APPLE_TOKEN" (401) for any verification failure -
+ * bad signature, wrong audience, expired, bad issuer, AND a missing or
+ * mismatched nonce - deliberately not split;
+ * "AUTH_ACCOUNT_LINK_REQUIRED" (409) when the Apple account's verified email
+ * already belongs to an existing Red Panda account, recoverable only by
+ * signing into that account and calling `linkAppleIdentity`;
+ * "APPLE_AUTH_DISABLED" (503) when the server has no Apple configuration.
+ */
+export async function loginWithAppleIdentityToken(
+  credential: AppleCredential
+): Promise<AuthResponse> {
+  return request<AuthResponse>('auth/apple', {
+    method: 'POST',
+    headers: JSON_HEADERS,
+    body: JSON.stringify(buildApplePayload(credential)),
+  });
+}
+
+/**
+ * The one place the Apple request body is assembled, so sign-in and link can
+ * never drift into two shapes for one credential.
+ *
+ * `fullName` is omitted entirely rather than sent as `null`/`""` when Apple
+ * gave none: the backend's DTO marks it `@IsOptional()`, and an explicitly
+ * empty value would be a claim ("this person has no name") where an absent
+ * key is the truth ("Apple said nothing this time").
+ */
+function buildApplePayload(credential: AppleCredential): Record<string, string> {
+  return {
+    identityToken: credential.identityToken,
+    rawNonce: credential.rawNonce,
+    ...(credential.fullName ? { fullName: credential.fullName } : {}),
+  };
+}
+
+/**
  * Asks the backend to deliver a one-time code over WhatsApp to `phoneE164`
  * (already normalized by `services/auth/phone-number.ts`).
  * `POST /auth/whatsapp/otp/request`.
@@ -202,10 +274,15 @@ export async function listAuthIdentities(): Promise<readonly AuthIdentitySummary
  * mismatch; a missing `provider` would render a row for nothing at all.
  *
  * `provider` is checked as a non-empty STRING, not against the known union:
- * an unfamiliar provider (a future `apple`) is a row this client cannot
- * render, and `features/auth/linked-methods.ts` already drops it from both
- * the rendering and the unlink-guard count. Rejecting the whole payload
- * here would take out the identities the client CAN render along with it.
+ * an unfamiliar provider is a row this client cannot render, and
+ * `features/auth/linked-methods.ts` already drops it from both the rendering
+ * and the unlink-guard count. Rejecting the whole payload here would take out
+ * the identities the client CAN render along with it.
+ *
+ * (This comment used to name `apple` as the hypothetical future provider.
+ * It now exists, and is a known member of the union - which is the outcome
+ * this leniency was designed to make survivable: clients that predate it
+ * degrade to hiding the row rather than failing the whole screen.)
  */
 function parseAuthIdentities(payload: unknown): readonly AuthIdentitySummary[] {
   if (!Array.isArray(payload)) {
@@ -271,6 +348,50 @@ export async function linkGoogleIdentity(
   const payload = await request<unknown>(
     'auth/identities/google/link',
     { method: 'POST', headers: JSON_HEADERS, body: JSON.stringify({ idToken }) },
+    { requiresAuth: true }
+  );
+
+  return parseAuthIdentities(payload);
+}
+
+/**
+ * Attaches an Apple identity to the ALREADY SIGNED-IN account.
+ * `POST /auth/identities/apple/link`. Requires auth.
+ *
+ * The recovery path for "AUTH_ACCOUNT_LINK_REQUIRED" on
+ * `loginWithAppleIdentityToken`: matching email addresses never merge
+ * accounts, so proving control of the Red Panda account (the bearer token)
+ * and of the Apple account (a freshly nonce-bound identity token) in one
+ * request is the only supported way to join them.
+ *
+ * WORTH KNOWING FOR APPLE SPECIFICALLY: that 409 is RARER than it is for
+ * Google, because an Apple Private Relay address
+ * (`something@privaterelay.appleid.com`) is unique per person per app team
+ * and therefore collides with nothing. A collision happens only when the
+ * person chose to share their real address AND that address already has an
+ * account. So a viewer reaching this path has genuinely got two accounts, and
+ * linking is genuinely what they want - it is not the app failing to
+ * recognise them.
+ *
+ * Returns the account's full, updated identity list.
+ *
+ * Error codes: "INVALID_APPLE_TOKEN" (401);
+ * "AUTH_IDENTITY_ALREADY_LINKED" (409) when that Apple account already
+ * belongs to a DIFFERENT Red Panda account - never transferred;
+ * "AUTH_PROVIDER_ALREADY_LINKED" (409) when this account already has a
+ * different Apple identity; "APPLE_AUTH_DISABLED" (503). Re-linking the
+ * identity this account already owns is an idempotent success, not a 409.
+ */
+export async function linkAppleIdentity(
+  credential: AppleCredential
+): Promise<readonly AuthIdentitySummary[]> {
+  const payload = await request<unknown>(
+    'auth/identities/apple/link',
+    {
+      method: 'POST',
+      headers: JSON_HEADERS,
+      body: JSON.stringify(buildApplePayload(credential)),
+    },
     { requiresAuth: true }
   );
 

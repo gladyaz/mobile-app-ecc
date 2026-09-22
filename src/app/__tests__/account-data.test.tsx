@@ -3,8 +3,12 @@ import { router } from 'expo-router';
 
 import AccountDataScreen from '@/app/account-data';
 import { ApiError } from '@/services/api/client';
-import { deleteMyAccount } from '@/services/auth/account-deletion-service';
-import { listAuthIdentities } from '@/services/auth/provider-auth-service';
+import {
+  deleteMyAccount,
+  fetchDeletionMethods,
+} from '@/services/auth/account-deletion-service';
+import { signInWithApple } from '@/services/auth/apple-sign-in';
+import { signInWithGoogle } from '@/services/auth/google-sign-in';
 import { exportMyData } from '@/services/export/export-service';
 import { openExternalUrl } from '@/services/links/open-external-url';
 import { clearPersistedProgressForIdentity } from '@/stores/series-progress';
@@ -24,6 +28,8 @@ jest.mock('@/stores/auth', () => ({
 
 jest.mock('@/services/auth/account-deletion-service');
 jest.mock('@/services/auth/provider-auth-service');
+jest.mock('@/services/auth/apple-sign-in');
+jest.mock('@/services/auth/google-sign-in');
 jest.mock('@/services/export/export-service');
 jest.mock('@/services/links/open-external-url');
 jest.mock('@/stores/video-interactions');
@@ -31,21 +37,22 @@ jest.mock('@/stores/series-progress');
 
 const mockedDeleteMyAccount = deleteMyAccount as jest.MockedFunction<typeof deleteMyAccount>;
 const mockedExportMyData = exportMyData as jest.MockedFunction<typeof exportMyData>;
-const mockedListAuthIdentities = listAuthIdentities as jest.MockedFunction<
-  typeof listAuthIdentities
+const mockedFetchDeletionMethods = fetchDeletionMethods as jest.MockedFunction<
+  typeof fetchDeletionMethods
 >;
+const mockedSignInWithApple = signInWithApple as jest.MockedFunction<typeof signInWithApple>;
+const mockedSignInWithGoogle = signInWithGoogle as jest.MockedFunction<typeof signInWithGoogle>;
 
-/** The shape `GET /auth/identities` returns for one linked method. */
-function buildIdentity(provider: 'email' | 'google' | 'whatsapp') {
-  return {
-    provider,
-    identifier: provider === 'email' ? 'jane@example.com' : null,
-    usable: true,
-    canBeUnlinked: provider !== 'email',
-    createdAt: '2026-01-01T00:00:00.000Z',
-    verifiedAt: '2026-01-01T00:00:00.000Z',
-  };
-}
+/**
+ * A successful Apple credential, as `services/auth/apple-sign-in.ts` returns
+ * one. The raw nonce travels WITH the token - see `apple-nonce.ts` for why
+ * neither half is useful alone.
+ */
+const APPLE_CREDENTIAL = {
+  status: 'success',
+  identityToken: 'apple.identity.token',
+  rawNonce: 'raw-nonce-abc',
+} as const;
 const mockedClearInteractions = clearPersistedInteractionsForIdentity as jest.MockedFunction<
   typeof clearPersistedInteractionsForIdentity
 >;
@@ -97,10 +104,11 @@ beforeEach(() => {
   mockedClearProgress.mockResolvedValue(undefined);
   mockedDeleteMyAccount.mockResolvedValue(undefined);
   mockedOpenExternalUrl.mockResolvedValue(true);
-  // Most cases here are about an ordinary email+password account, which is the
-  // only kind V1 can create. The cases that pin the passwordless behaviour
-  // override this.
-  mockedListAuthIdentities.mockResolvedValue([buildIdentity('email')]);
+  // Most cases here are about an ordinary email+password account. The cases
+  // that pin provider reauthentication override this.
+  mockedFetchDeletionMethods.mockResolvedValue(['password']);
+  mockedSignInWithApple.mockResolvedValue(APPLE_CREDENTIAL);
+  mockedSignInWithGoogle.mockResolvedValue({ status: 'success', idToken: 'google.id.token' });
 });
 
 describe('AccountDataScreen - auth guard', () => {
@@ -291,7 +299,10 @@ describe('AccountDataScreen - delete my account', () => {
     await fireEvent.press(getByTestId('delete-account-submit'));
     await fireEvent.press(getByTestId('confirm-dialog-confirm'));
 
-    await waitFor(() => expect(mockedDeleteMyAccount).toHaveBeenCalledWith('correct-password'));
+    await waitFor(() => expect(mockedDeleteMyAccount).toHaveBeenCalledWith({
+      method: 'password',
+      currentPassword: 'correct-password',
+    }));
     await waitFor(() => expect(mockedClearInteractions).toHaveBeenCalledWith('user_1'));
     await waitFor(() => expect(mockedClearProgress).toHaveBeenCalledWith('user_1'));
     await waitFor(() => expect(mockLogout).toHaveBeenCalledTimes(1));
@@ -322,7 +333,10 @@ describe('AccountDataScreen - delete my account', () => {
     await fireEvent.press(getByTestId('delete-account-submit'));
     await fireEvent.press(getByTestId('confirm-dialog-confirm'));
 
-    await waitFor(() => expect(mockedDeleteMyAccount).toHaveBeenCalledWith('correct-password'));
+    await waitFor(() => expect(mockedDeleteMyAccount).toHaveBeenCalledWith({
+      method: 'password',
+      currentPassword: 'correct-password',
+    }));
     await waitFor(() => expect(mockLogout).toHaveBeenCalledTimes(1));
     // Must be the PRE-deletion id ('user_1'), never `undefined`/`null` and
     // never anything read after `logout()` cleared the mocked store above.
@@ -445,7 +459,7 @@ describe('AccountDataScreen - no dev-only controls reachable', () => {
 
 describe('AccountDataScreen - deletion is only offered where it can succeed', () => {
   it('offers the password-gated deletion to an account that has a password', async () => {
-    mockedListAuthIdentities.mockResolvedValue([buildIdentity('email')]);
+    mockedFetchDeletionMethods.mockResolvedValue(['password']);
 
     const { getByTestId, queryByTestId } = await render(<AccountDataScreen />);
 
@@ -454,19 +468,157 @@ describe('AccountDataScreen - deletion is only offered where it can succeed', ()
     expect(queryByTestId('delete-account-unavailable')).toBeNull();
   });
 
-  it('does not offer a password form to a passwordless account, and says why', async () => {
-    // `POST /users/me/deletion` requires the current password and fails closed
-    // with INVALID_CREDENTIALS for an account that has none. The screen used to
-    // render that refusal as "Password saat ini salah." - telling a viewer they
-    // mistyped a password they never had. docs/api-contract.md forbids offering
-    // deletion as if it will work for such an account.
-    mockedListAuthIdentities.mockResolvedValue([buildIdentity('google')]);
+  it('does not offer a password form to a passwordless account', async () => {
+    // `POST /users/me/deletion` with `method: "password"` fails closed for an
+    // account that has none, and the screen used to render that refusal as
+    // "Password saat ini salah." - telling a viewer they mistyped a password
+    // they never had. The form must not appear at all.
+    mockedFetchDeletionMethods.mockResolvedValue(['apple']);
 
     const { getByTestId, queryByTestId } = await render(<AccountDataScreen />);
 
-    await waitFor(() => expect(getByTestId('delete-account-unavailable')).toBeTruthy());
+    await waitFor(() => expect(getByTestId('delete-account-submit')).toBeTruthy());
     expect(queryByTestId('delete-account-password-input')).toBeNull();
-    expect(queryByTestId('delete-account-submit')).toBeNull();
+  });
+
+  it('offers an in-app deletion to an Apple-only account instead of a web dead end', async () => {
+    // THE WHOLE POINT OF THE PROVIDER REAUTH WORK. This account has no
+    // password, and before the backend grew per-identity deletion proofs it
+    // was sent to the public web page with copy admitting the request merely
+    // gets "submitted". It can now delete itself in-app.
+    mockedFetchDeletionMethods.mockResolvedValue(['apple']);
+
+    const { getByTestId, queryByTestId } = await render(<AccountDataScreen />);
+
+    await waitFor(() => expect(getByTestId('delete-account-provider-hint')).toBeTruthy());
+    expect(getByTestId('delete-account-submit')).toBeTruthy();
+    expect(queryByTestId('delete-account-unavailable')).toBeNull();
+  });
+
+  it('offers an in-app deletion to a Google-only account too', async () => {
+    mockedFetchDeletionMethods.mockResolvedValue(['google']);
+
+    const { getByTestId, queryByTestId } = await render(<AccountDataScreen />);
+
+    await waitFor(() => expect(getByTestId('delete-account-submit')).toBeTruthy());
+    expect(queryByTestId('delete-account-unavailable')).toBeNull();
+  });
+
+  it('lets a multi-provider account pick which method to confirm with', async () => {
+    mockedFetchDeletionMethods.mockResolvedValue(['password', 'apple']);
+
+    const { getByTestId } = await render(<AccountDataScreen />);
+
+    await waitFor(() => expect(getByTestId('delete-account-method-picker')).toBeTruthy());
+    expect(getByTestId('delete-account-method-password')).toBeTruthy();
+    expect(getByTestId('delete-account-method-apple')).toBeTruthy();
+  });
+
+  it('shows no picker when the account has exactly one method', async () => {
+    // One disabled-looking chip would be furniture on the most alarming
+    // screen in the app.
+    mockedFetchDeletionMethods.mockResolvedValue(['apple']);
+
+    const { getByTestId, queryByTestId } = await render(<AccountDataScreen />);
+
+    await waitFor(() => expect(getByTestId('delete-account-submit')).toBeTruthy());
+    expect(queryByTestId('delete-account-method-picker')).toBeNull();
+  });
+});
+
+describe('AccountDataScreen - provider reauthentication for deletion', () => {
+  it('collects a FRESH Apple credential and sends it as the deletion proof', async () => {
+    mockedFetchDeletionMethods.mockResolvedValue(['apple']);
+
+    const { getByTestId } = await render(<AccountDataScreen />);
+
+    await waitFor(() => expect(getByTestId('delete-account-submit')).toBeTruthy());
+
+    await fireEvent.press(getByTestId('delete-account-submit'));
+    await fireEvent.press(getByTestId('confirm-dialog-confirm'));
+
+    await waitFor(() =>
+      expect(mockedDeleteMyAccount).toHaveBeenCalledWith({
+        method: 'apple',
+        identityToken: 'apple.identity.token',
+        rawNonce: 'raw-nonce-abc',
+      })
+    );
+    // A valid session is never sufficient: the sheet must actually have run.
+    expect(mockedSignInWithApple).toHaveBeenCalledTimes(1);
+  });
+
+  it('asks for the Apple credential only AFTER the irreversibility warning is confirmed', async () => {
+    // Consent before authentication. Sending somebody through Apple's sheet
+    // and only then telling them this permanently deletes everything would be
+    // asking in the wrong order.
+    mockedFetchDeletionMethods.mockResolvedValue(['apple']);
+
+    const { getByTestId } = await render(<AccountDataScreen />);
+
+    await waitFor(() => expect(getByTestId('delete-account-submit')).toBeTruthy());
+
+    await fireEvent.press(getByTestId('delete-account-submit'));
+
+    expect(mockedSignInWithApple).not.toHaveBeenCalled();
+
+    await fireEvent.press(getByTestId('confirm-dialog-confirm'));
+
+    await waitFor(() => expect(mockedSignInWithApple).toHaveBeenCalledTimes(1));
+  });
+
+  it('aborts the deletion when the Apple sheet is cancelled, even after confirmation', async () => {
+    // The safe direction: a cancelled sheet stops a deletion the viewer had
+    // already confirmed, rather than proceeding without a proof.
+    mockedFetchDeletionMethods.mockResolvedValue(['apple']);
+    mockedSignInWithApple.mockResolvedValue({ status: 'cancelled' });
+
+    const { getByTestId } = await render(<AccountDataScreen />);
+
+    await waitFor(() => expect(getByTestId('delete-account-submit')).toBeTruthy());
+
+    await fireEvent.press(getByTestId('delete-account-submit'));
+    await fireEvent.press(getByTestId('confirm-dialog-confirm'));
+
+    expect(mockedDeleteMyAccount).not.toHaveBeenCalled();
+    expect(mockLogout).not.toHaveBeenCalled();
+  });
+
+  it('collects a Google credential for a Google-only account', async () => {
+    mockedFetchDeletionMethods.mockResolvedValue(['google']);
+
+    const { getByTestId } = await render(<AccountDataScreen />);
+
+    await waitFor(() => expect(getByTestId('delete-account-submit')).toBeTruthy());
+
+    await fireEvent.press(getByTestId('delete-account-submit'));
+    await fireEvent.press(getByTestId('confirm-dialog-confirm'));
+
+    await waitFor(() =>
+      expect(mockedDeleteMyAccount).toHaveBeenCalledWith({
+        method: 'google',
+        idToken: 'google.id.token',
+      })
+    );
+  });
+
+  it('never asks a provider sheet for a password account', async () => {
+    mockedFetchDeletionMethods.mockResolvedValue(['password']);
+
+    const { getByTestId } = await render(<AccountDataScreen />);
+
+    await waitFor(() => expect(getByTestId('delete-account-password-input')).toBeTruthy());
+
+    await fireEvent.changeText(
+      getByTestId('delete-account-password-input'),
+      'correct-password'
+    );
+    await fireEvent.press(getByTestId('delete-account-submit'));
+    await fireEvent.press(getByTestId('confirm-dialog-confirm'));
+
+    await waitFor(() => expect(mockedDeleteMyAccount).toHaveBeenCalled());
+    expect(mockedSignInWithApple).not.toHaveBeenCalled();
+    expect(mockedSignInWithGoogle).not.toHaveBeenCalled();
   });
 });
 
@@ -477,7 +629,12 @@ describe('AccountDataScreen - passwordless deletion fallback', () => {
   const savedDeletionUrl = process.env.EXPO_PUBLIC_ACCOUNT_DELETION_URL;
 
   beforeEach(() => {
-    mockedListAuthIdentities.mockResolvedValue([buildIdentity('google')]);
+    // An account the SERVER says has no verifiable proof - e.g. a Google-only
+    // account on a server with Google auth switched off, or one whose only
+    // method is WhatsApp (which this build does not present). This is now the
+    // ONLY route to the web page; a Google or Apple account reaches the
+    // in-app flow instead.
+    mockedFetchDeletionMethods.mockResolvedValue([]);
     process.env.EXPO_PUBLIC_ACCOUNT_DELETION_URL = ACCOUNT_DELETION_URL;
   });
 
@@ -562,11 +719,11 @@ describe('AccountDataScreen - passwordless deletion fallback', () => {
     expect(queryByTestId('delete-account-open-web-form')).toBeNull();
   });
 
-  it('keeps deletion available when the identity lookup itself fails', async () => {
-    // Fail SAFE, not closed. A transient failure of an unrelated request must
-    // not take away a viewer's ability to delete their own account; the server
-    // still refuses correctly if there really is no password.
-    mockedListAuthIdentities.mockRejectedValue(new Error('network error'));
+  it('keeps deletion available when the methods lookup itself fails', async () => {
+    // Fail SAFE, not closed. A transient failure must not take away a
+    // viewer's ability to delete their own account; the server still refuses
+    // correctly if there really is no password.
+    mockedFetchDeletionMethods.mockRejectedValue(new Error('network error'));
 
     const { getByTestId } = await render(<AccountDataScreen />);
 
@@ -574,9 +731,9 @@ describe('AccountDataScreen - passwordless deletion fallback', () => {
   });
 
   it('shows neither branch until the lookup settles, so nothing is rendered on a guess', async () => {
-    const deferred = createDeferred<Awaited<ReturnType<typeof listAuthIdentities>>>();
+    const deferred = createDeferred<Awaited<ReturnType<typeof fetchDeletionMethods>>>();
 
-    mockedListAuthIdentities.mockReturnValue(deferred.promise);
+    mockedFetchDeletionMethods.mockReturnValue(deferred.promise);
 
     const { getByTestId, queryByTestId } = await render(<AccountDataScreen />);
 
@@ -585,7 +742,7 @@ describe('AccountDataScreen - passwordless deletion fallback', () => {
     expect(queryByTestId('delete-account-unavailable')).toBeNull();
 
     await act(async () => {
-      deferred.resolve([buildIdentity('email')]);
+      deferred.resolve(['password']);
     });
 
     await waitFor(() => expect(getByTestId('delete-account-password-input')).toBeTruthy());

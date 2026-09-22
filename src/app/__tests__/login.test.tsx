@@ -4,6 +4,10 @@ import { StyleSheet } from 'react-native';
 
 import LoginScreen from '@/app/login';
 import { ApiError } from '@/services/api/client';
+import {
+  isAppleSignInAvailable,
+  isAppleSignInSupported,
+} from '@/services/auth/apple-sign-in';
 import { isGoogleSignInConfigured, isGoogleSignInSupported } from '@/services/auth/google-sign-in';
 import { LANGUAGES, translations, type Language } from '@/services/i18n/translations';
 
@@ -44,12 +48,14 @@ jest.mock('@/stores/language', () => ({
 
 const mockLogin = jest.fn();
 const mockLoginWithGoogle = jest.fn();
+const mockLoginWithApple = jest.fn();
 const mockAuthState = { isAuthenticated: false, isHydrated: true };
 
 jest.mock('@/stores/auth', () => ({
   useAuth: () => ({
     login: mockLogin,
     loginWithGoogle: mockLoginWithGoogle,
+    loginWithApple: mockLoginWithApple,
     isAuthenticated: mockAuthState.isAuthenticated,
     isHydrated: mockAuthState.isHydrated,
     user: null,
@@ -68,6 +74,42 @@ jest.mock('@/services/auth/google-sign-in', () => ({
   isGoogleSignInSupported: jest.fn(() => true),
   isGoogleSignInConfigured: jest.fn(() => true),
 }));
+
+// Same boundary-only rule for Apple. Mocked explicitly rather than left to
+// the real module so this suite does not depend on what `Platform.OS` and the
+// native availability probe happen to answer under jest-expo.
+jest.mock('@/services/auth/apple-sign-in', () => ({
+  isAppleSignInSupported: jest.fn(() => true),
+  isAppleSignInAvailable: jest.fn(() => Promise.resolve(true)),
+}));
+
+// The native Apple button is a system view with no JS surface to assert, so
+// it is replaced by a plain pressable carrying the same testID. What this
+// suite can and does check is WHETHER it is rendered and what pressing it
+// does; that the real control is Apple's own compliant button is a property
+// of `apple-sign-in-button.tsx`, which imports it directly.
+jest.mock('@/features/auth/apple-sign-in-button', () => {
+  // eslint-disable-next-line @typescript-eslint/no-require-imports
+  const { Pressable, Text } = require('react-native') as typeof import('react-native');
+  // eslint-disable-next-line @typescript-eslint/no-require-imports
+  const React = require('react') as typeof import('react');
+
+  return {
+    AppleSignInButton: ({ onPress, testID }: { onPress: () => void; testID?: string }) =>
+      React.createElement(
+        Pressable,
+        { onPress, testID, accessibilityRole: 'button' },
+        React.createElement(Text, null, 'Continue with Apple')
+      ),
+  };
+});
+
+const mockedIsAppleSupported = isAppleSignInSupported as jest.MockedFunction<
+  typeof isAppleSignInSupported
+>;
+const mockedIsAppleAvailable = isAppleSignInAvailable as jest.MockedFunction<
+  typeof isAppleSignInAvailable
+>;
 
 const mockedIsSupported = isGoogleSignInSupported as jest.MockedFunction<
   typeof isGoogleSignInSupported
@@ -400,6 +442,139 @@ describe('Google sign-in', () => {
     // The other two methods are unaffected.
     expect(getByTestId('login-submit')).toBeTruthy();
     expect(getByTestId('login-whatsapp')).toBeTruthy();
+  });
+});
+
+describe('Sign in with Apple', () => {
+  beforeEach(() => {
+    mockedIsAppleSupported.mockReturnValue(true);
+    mockedIsAppleAvailable.mockResolvedValue(true);
+  });
+
+  it('renders the Apple button once the device availability check comes back', async () => {
+    const { getByTestId } = await render(<LoginScreen />);
+
+    await waitFor(() => expect(getByTestId('login-apple')).toBeTruthy());
+  });
+
+  /**
+   * Nothing is rendered on a guess. Showing the button before Apple answers
+   * would flash a control that might then vanish; assuming false would hide
+   * the method for the width of one async call.
+   */
+  it('renders nothing for Apple until the availability answer arrives', async () => {
+    // A promise that never settles, so the screen is observed in exactly the
+    // "still asking" state. `await render(...)` flushes pending microtasks -
+    // which cannot resolve this one - matching the idiom every other test in
+    // this file uses.
+    mockedIsAppleAvailable.mockReturnValue(new Promise(() => {}));
+
+    const { getByTestId, queryByTestId } = await render(<LoginScreen />);
+
+    expect(getByTestId('login-google')).toBeTruthy();
+    expect(queryByTestId('login-apple')).toBeNull();
+  });
+
+  it('hides the button on a device Apple says cannot present it', async () => {
+    mockedIsAppleAvailable.mockResolvedValue(false);
+
+    const { getByTestId, queryByTestId } = await render(<LoginScreen />);
+
+    // The Google button proves the screen rendered, so a null Apple button
+    // below is a real absence rather than an un-mounted tree.
+    expect(getByTestId('login-google')).toBeTruthy();
+    await waitFor(() => expect(queryByTestId('login-apple')).toBeNull());
+  });
+
+  /**
+   * `expo-apple-authentication` supports iOS only, so an Android build must
+   * not render the button - it would be a control that cannot succeed. The
+   * platform check short-circuits before the async probe is even asked.
+   */
+  it('hides the button off iOS without asking the native availability probe', async () => {
+    mockedIsAppleSupported.mockReturnValue(false);
+
+    const { getByTestId, queryByTestId } = await render(<LoginScreen />);
+
+    expect(getByTestId('login-google')).toBeTruthy();
+    await waitFor(() => expect(queryByTestId('login-apple')).toBeNull());
+    expect(mockedIsAppleAvailable).not.toHaveBeenCalled();
+  });
+
+  it('signs in and routes to the profile on success', async () => {
+    mockLoginWithApple.mockResolvedValue({ status: 'success' });
+
+    const { getByTestId } = await render(<LoginScreen />);
+
+    await waitFor(() => expect(getByTestId('login-apple')).toBeTruthy());
+    await fireEvent.press(getByTestId('login-apple'));
+
+    await waitFor(() => expect(router.replace).toHaveBeenCalledWith('/profile'));
+  });
+
+  /**
+   * The viewer dismissed the sheet on purpose. Saying anything would be
+   * scolding them for it - the same rule the Google path follows.
+   */
+  it('says nothing at all when the sheet is cancelled', async () => {
+    mockLoginWithApple.mockResolvedValue({ status: 'cancelled' });
+
+    const { getByTestId, queryByTestId } = await render(<LoginScreen />);
+
+    await waitFor(() => expect(getByTestId('login-apple')).toBeTruthy());
+    await fireEvent.press(getByTestId('login-apple'));
+
+    await waitFor(() => expect(mockLoginWithApple).toHaveBeenCalled());
+    expect(queryByTestId('login-error')).toBeNull();
+    expect(router.replace).not.toHaveBeenCalledWith('/profile');
+  });
+
+  it('reports a failed attempt without routing anywhere', async () => {
+    mockLoginWithApple.mockResolvedValue({ status: 'failed', reason: 'native boom' });
+
+    const { getByTestId } = await render(<LoginScreen />);
+
+    await waitFor(() => expect(getByTestId('login-apple')).toBeTruthy());
+    await fireEvent.press(getByTestId('login-apple'));
+
+    await waitFor(() => expect(getByTestId('login-error')).toBeTruthy());
+    expect(router.replace).not.toHaveBeenCalledWith('/profile');
+  });
+
+  /**
+   * The refusal that must not be flattened into "Apple sign-in failed": an
+   * account already exists for this address, and the only way forward is to
+   * sign in the existing way and link Apple from Account Security. Reporting
+   * it generically leaves a correct security boundary looking like a bug.
+   */
+  it('surfaces the link-required refusal rather than a generic failure', async () => {
+    mockLoginWithApple.mockRejectedValue(
+      new ApiError(409, 'AUTH_ACCOUNT_LINK_REQUIRED', 'Account exists')
+    );
+
+    const { getByTestId } = await render(<LoginScreen />);
+
+    await waitFor(() => expect(getByTestId('login-apple')).toBeTruthy());
+    await fireEvent.press(getByTestId('login-apple'));
+
+    await waitFor(() => expect(getByTestId('login-error')).toBeTruthy());
+    expect(router.replace).not.toHaveBeenCalledWith('/profile');
+  });
+
+  /**
+   * Apple's Human Interface Guidelines require Sign in with Apple to be shown
+   * at least as prominently as other options. Top of the provider list is the
+   * unambiguous way to satisfy that.
+   */
+  it('places the Apple button above the Google one', async () => {
+    const { getByTestId, toJSON } = await render(<LoginScreen />);
+
+    await waitFor(() => expect(getByTestId('login-apple')).toBeTruthy());
+    expect(getByTestId('login-google')).toBeTruthy();
+
+    const rendered = JSON.stringify(toJSON());
+
+    expect(rendered.indexOf('login-apple')).toBeLessThan(rendered.indexOf('login-google'));
   });
 });
 

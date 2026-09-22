@@ -3,6 +3,7 @@ import { useCallback, useEffect, useState } from 'react';
 
 import {
   DELETION_METHODS_LOAD_ERROR,
+  describeAppleReauthOutcome,
   describeDeleteAccountError,
   describeDeletionOtpRequestError,
   describeGoogleReauthOutcome,
@@ -16,6 +17,7 @@ import {
   type DeletionProof,
   type DeletionProofMethod,
 } from '@/services/auth/account-deletion-service';
+import { isAppleSignInSupported, signInWithApple } from '@/services/auth/apple-sign-in';
 import { signInWithGoogle } from '@/services/auth/google-sign-in';
 import { useAuth } from '@/stores/auth';
 import { clearPersistedProgressForIdentity } from '@/stores/series-progress';
@@ -52,6 +54,11 @@ type GoogleProofState =
   | { readonly status: 'authenticating' }
   | { readonly status: 'ready'; readonly idToken: string };
 
+type AppleProofState =
+  | { readonly status: 'idle' }
+  | { readonly status: 'authenticating' }
+  | { readonly status: 'ready'; readonly identityToken: string; readonly rawNonce: string };
+
 export type AccountDeletionState = {
   readonly isLoadingMethods: boolean;
   readonly methodsError: string | null;
@@ -62,6 +69,8 @@ export type AccountDeletionState = {
   readonly code: string;
   readonly isGoogleAuthenticating: boolean;
   readonly isGoogleVerified: boolean;
+  readonly isAppleAuthenticating: boolean;
+  readonly isAppleVerified: boolean;
   readonly hasRequestedCode: boolean;
   readonly isRequestingCode: boolean;
   readonly secondsUntilResend: number;
@@ -82,6 +91,7 @@ export type AccountDeletionActions = {
   readonly setPassword: (next: string) => void;
   readonly setCode: (next: string) => void;
   readonly authenticateWithGoogle: () => void;
+  readonly authenticateWithApple: () => void;
   readonly requestDeletionCode: () => void;
   readonly requestDelete: () => void;
   readonly cancelDelete: () => void;
@@ -99,6 +109,7 @@ export function useAccountDeletion(): AccountDeletionState & AccountDeletionActi
   const [password, setPasswordState] = useState('');
   const [code, setCodeState] = useState('');
   const [google, setGoogle] = useState<GoogleProofState>({ status: 'idle' });
+  const [apple, setApple] = useState<AppleProofState>({ status: 'idle' });
   const [hasRequestedCode, setHasRequestedCode] = useState(false);
   const [isRequestingCode, setIsRequestingCode] = useState(false);
 
@@ -125,7 +136,13 @@ export function useAccountDeletion(): AccountDeletionState & AccountDeletionActi
    */
   const loadMethods = useCallback(() => {
     return fetchDeletionMethods()
-      .then((available) => {
+      .then((offered) => {
+        // The server cannot know the handset. An Apple proof can only be
+        // produced on iOS, so elsewhere it is not offered at all.
+        const available = offered.filter(
+          (method) => method !== 'apple' || isAppleSignInSupported()
+        );
+
         setMethods(available);
         setMethodsError(null);
         setSelectedMethod((current) =>
@@ -167,6 +184,7 @@ export function useAccountDeletion(): AccountDeletionState & AccountDeletionActi
     setPasswordState('');
     setCodeState('');
     setGoogle({ status: 'idle' });
+    setApple({ status: 'idle' });
     setHasRequestedCode(false);
     setProofError(null);
     setIsSubmitted(false);
@@ -246,6 +264,38 @@ export function useAccountDeletion(): AccountDeletionState & AccountDeletionActi
   }, []);
 
   /**
+   * The Apple counterpart of `authenticateWithGoogle`, under the same rule: it
+   * calls the native adapter only and never a login route, so re-proving an
+   * identity can never switch the signed-in account.
+   */
+  const authenticateWithApple = useCallback(() => {
+    setProofError(null);
+    setDeleteError(null);
+    setApple({ status: 'authenticating' });
+
+    void (async () => {
+      const result = await signInWithApple();
+
+      if (result.status === 'success') {
+        setApple({
+          status: 'ready',
+          identityToken: result.identityToken,
+          rawNonce: result.rawNonce,
+        });
+        return;
+      }
+
+      setApple({ status: 'idle' });
+
+      const message = describeAppleReauthOutcome(result.status);
+
+      if (message) {
+        setProofError(message);
+      }
+    })();
+  }, []);
+
+  /**
    * Asks the backend to send an ACCOUNT-DELETION code to the number this
    * account already has linked.
    *
@@ -291,10 +341,14 @@ export function useAccountDeletion(): AccountDeletionState & AccountDeletionActi
         return google.status === 'ready' ? { method: 'google', idToken: google.idToken } : null;
       case 'whatsapp':
         return code.length === DELETION_OTP_CODE_LENGTH ? { method: 'whatsapp', code } : null;
+      case 'apple':
+        return apple.status === 'ready'
+          ? { method: 'apple', identityToken: apple.identityToken, rawNonce: apple.rawNonce }
+          : null;
       default:
         return null;
     }
-  }, [code, google, password, selectedMethod]);
+  }, [apple, code, google, password, selectedMethod]);
 
   const proof = buildProof();
 
@@ -417,6 +471,8 @@ export function useAccountDeletion(): AccountDeletionState & AccountDeletionActi
     code,
     isGoogleAuthenticating: google.status === 'authenticating',
     isGoogleVerified: google.status === 'ready',
+    isAppleAuthenticating: apple.status === 'authenticating',
+    isAppleVerified: apple.status === 'ready',
     hasRequestedCode,
     isRequestingCode,
     secondsUntilResend: secondsRemaining,
@@ -431,6 +487,7 @@ export function useAccountDeletion(): AccountDeletionState & AccountDeletionActi
     setPassword,
     setCode,
     authenticateWithGoogle,
+    authenticateWithApple,
     requestDeletionCode,
     requestDelete,
     cancelDelete,

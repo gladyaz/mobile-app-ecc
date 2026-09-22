@@ -1,5 +1,13 @@
 # Red Panda Drama — iOS release readiness
 
+> **Handover note:** this was written on the older iOS branch line. In the
+> consolidated branch `expo.name` stays `Red Panda` (Android label), and the iOS
+> display name comes from `ios.infoPlist.CFBundleDisplayName`. Account deletion
+> lives in `src/features/account-deletion/`; an account with no usable proof is
+> pointed at support, not at a web-page button. Support links are read by
+> `src/constants/support.ts` and shown on the Help screen. Where the text below
+> says otherwise, this note wins.
+
 The iOS counterpart to [release-readiness-android.md](./release-readiness-android.md).
 It records what this repository is configured to build for App Store / TestFlight,
 what still has to happen outside it, and what would get a build rejected.
@@ -53,31 +61,97 @@ this slice — do not restore one, regenerate it.
 
 ---
 
-## 2. Sign in with Apple — **NOT YET IMPLEMENTED**
+## 2. Sign in with Apple — **IMPLEMENTED**
 
-**Status: NOT IMPLEMENTED. Nothing in this repository does Apple sign-in.**
+**Status: implemented end to end, and verified against a generated build.**
 
-Enabling the capability on the Apple App ID does not change the binary. There is
-no `expo-apple-authentication` dependency, no Apple button, no identity-token or
-nonce handling, and `ios.entitlements` resolves to `{}` — the generated
-`RedPandaDrama.entitlements` is an empty dict, with no
-`com.apple.developer.applesignin`. `src/types/auth.ts` lists
-`['email', 'google', 'whatsapp']` and no `apple`. The backend has no
-`POST /auth/apple` (see [api-contract.md](./api-contract.md)).
+The generated `ios/RedPandaDrama/RedPandaDrama.entitlements` now contains:
 
-**Is it required?** Guideline 4.8 requires an equivalent privacy-preserving
-option only when a third-party login sets up the *primary* account. This app
-also ships its own email/password account system (`POST /auth/register`,
-`src/app/register.tsx`), which normally satisfies that. So Sign in with Apple is
-a **product decision, not a hard blocker** — as long as email/password
-registration stays visible and Google is not the only path.
+```xml
+<key>com.apple.developer.applesignin</key>
+<array><string>Default</string></array>
+```
 
-**If it is added later, one thing must be solved first.** Every Sign in with
-Apple account is passwordless, and a passwordless account cannot complete in-app
-deletion (§6). Today that is covered by a link to the web deletion page. With
-Apple sign-in shipped, 100% of those users would land on that fallback, and
-guideline 5.1.1(v) scrutiny goes up accordingly. Build the verified-provider
-reauthentication flow on the backend before, or alongside, Apple sign-in.
+Two switches in `app.json` produce it, and they fail differently, so
+`scripts/check-release-ios.js` blocks on **both**:
+
+| Switch | What it does | How it fails if missing |
+|---|---|---|
+| `ios.usesAppleSignIn: true` | emits the entitlement | loud — the sheet fails at runtime on a real device |
+| `expo-apple-authentication` plugin | links the native module | silent — `isAvailableAsync()` is false, the button is hidden, the app ships with Google and no Apple equivalent |
+
+### The flow
+
+1. **`services/auth/apple-nonce.ts`** generates a cryptographically random
+   32-byte raw nonce (`expo-crypto`'s CSPRNG) and SHA-256s it.
+2. **`services/auth/apple-sign-in.ts`** passes the **hash** to Apple as
+   `signInAsync({ nonce })` and keeps the **raw** value. Apple echoes the hash
+   verbatim into the token's `nonce` claim.
+3. The app sends the identity token **and the raw nonce** to
+   `POST /auth/apple`.
+4. The backend re-hashes the raw nonce and requires it to equal the signed
+   claim (`validateAppleClaims`).
+
+The hash is what crosses Apple; the raw value never does. A captured token is
+therefore committed to a preimage the attacker does not hold, so it cannot be
+replayed against a different attempt — or against an account deletion (§6).
+
+`expo-apple-authentication` passes `nonce` straight through and hashes nothing
+itself, so **double-hashing on either side is the failure mode to watch for**.
+It produces a generic `INVALID_APPLE_TOKEN` with no client-side clue, which is
+why both sides pin the digest against the same published SHA-256 vectors
+(`apple-nonce.test.ts`, `apple-id-token.util.spec.ts`).
+
+### Backend verification
+
+`POST /auth/apple` verifies the token against Apple's published JWKS
+(`https://appleid.apple.com/auth/keys`), RS256 pinned to a single-value
+allowlist, `iss` exact-matched to `https://appleid.apple.com`, `aud` exact-matched
+against `APPLE_OAUTH_CLIENT_IDS` (the **bundle id** for a native flow, not a
+console client id), expiry with 60s skew, a non-empty `sub`, and the nonce
+binding. Signature first, claims second — so the nonce is a replay defense, not
+a guessing surface.
+
+**No Apple client secret is required or accepted.** Verifying an identity token
+needs only Apple's public keys and the bundle id. The `.p8` key and the
+`client_secret` JWT built from it belong solely to the authorization-code
+exchange, which this backend deliberately never performs.
+
+### Name and email
+
+- **Name** arrives only on the *first* authorization, in the native credential,
+  never in the token. It is therefore client-supplied, and is confined to
+  becoming `User.displayName` at account creation. It never becomes
+  `providerSubject`, never reaches the collision check, and linking ignores it
+  outright so it cannot rename an existing account.
+- **Email** may be an Apple Private Relay alias, and may be absent on a repeat
+  sign-in. It is read from the **verified token only** — the request DTO has
+  deliberately no `email` field, because accepting one would let a caller
+  influence the account-collision check.
+- **A repeat sign-in cannot blank either value**, and that is structural rather
+  than defensive: a returning identity takes the existing-identity branch, which
+  writes nothing to the `User` row. Only account creation writes them, and it
+  runs once.
+
+### Account collision
+
+A brand-new Apple identity whose *verified* email matches an existing account is
+refused with `AUTH_ACCOUNT_LINK_REQUIRED` — nothing created, nothing linked, no
+session. The recovery path is to sign in the existing way and link Apple from
+Account Security. **Accounts never merge on a matching address.**
+
+This is rarer for Apple than for Google: a Private Relay address is unique per
+person per app team and collides with nothing. A viewer who hits it genuinely
+has two accounts.
+
+### Platform scope
+
+The **button** is iOS-only (`expo-apple-authentication` supports no other
+platform), gated by a synchronous platform check plus Apple's own async
+`isAvailableAsync()`, so a device on too old an iOS is never offered it. The
+**identity** is rendered on every platform: an account that linked Apple on an
+iPhone still sees that method in Account Security on Android, correctly counted
+by the unlink guard.
 
 ---
 
@@ -202,20 +276,46 @@ Each renders a Profile row only when its URL is a valid absolute `https` URL
 
 ### Account deletion, and exactly what it does
 
+**Provider-aware reauthentication is implemented.** `POST /users/me/deletion`
+takes a `method` discriminator and verifies a proof appropriate to the identity.
+A valid access token remains necessary and is never sufficient; `confirmDeletion`
+is an intent flag, not a credential.
+
 | Account type | In-app path |
 |---|---|
-| Email + password | **Full in-app deletion.** Password-gated, irreversible confirmation dialog, `POST /users/me/deletion`, local purge, sign-out. Unchanged by this slice. |
-| Google (passwordless) | **In-app *request*.** Data & Privacy shows "Ajukan Penghapusan Akun", which opens the published deletion page. |
+| Email + password | **Full in-app deletion**, password-gated. Unchanged. |
+| Google (passwordless) | **Full in-app deletion.** Re-authenticates with a fresh Google ID token, bound to this account's own Google `sub`. |
+| Apple (passwordless) | **Full in-app deletion.** Re-authenticates with a fresh, **nonce-bound** Apple identity token, bound to this account's own Apple `sub`. |
+| Multi-provider | Any linked method. The screen shows a picker when more than one is available. |
+| No verifiable method | **Web page fallback**, which is now the only route to it. |
 
-The passwordless branch used to be prose telling the viewer to find an email
-address on the privacy policy page. It is now a real control, and the copy is
-deliberately honest: it says the request is completed on the web page, because
-that is what happens. The backend cannot do better yet —
-[api-contract.md](./api-contract.md) records that self-delete for a passwordless
-account "needs a verified-provider reauthentication flow, which does not exist".
+The screen asks `GET /users/me/deletion/methods` rather than inferring from the
+identity list, because only the server knows whether a provider is currently
+enabled. An empty list is a truthful, reachable answer — a Google-only account on
+a server with Google auth off genuinely has no usable proof — and that is the one
+case that still lands on the published web page.
 
-**That backend flow is the real fix**, and it is the one prerequisite for Sign in
-with Apple (§2).
+**The proof is bound to the caller.** A validly-signed provider token proves
+control of *some* provider account; it says nothing about which Red Panda account
+may be deleted. The verified `sub` is compared against this account's own
+`AuthIdentity.providerSubject`, and a mismatch is
+`ACCOUNT_DELETION_PROOF_MISMATCH` — deliberately distinct from
+`INVALID_APPLE_TOKEN`/`INVALID_GOOGLE_TOKEN`, because nothing is wrong with the
+credential, it is simply the wrong one.
+
+**The Apple proof is the strongest of the three.** Its nonce means a token
+harvested from an ordinary sign-in — even a recent one for the right account —
+cannot be replayed to authorize an irreversible deletion. The Google path has no
+equivalent and relies on the token's short lifetime instead.
+
+**Consent comes before authentication.** The irreversibility dialog is shown
+first; the provider sheet runs only after it is confirmed. A cancelled sheet
+aborts the deletion, which is the safe direction.
+
+WhatsApp deletion exists on the backend but has no UI here, because this build
+does not offer WhatsApp login at all (the deployed server answers every WhatsApp
+route with 503). Such an account falls through to the web page rather than to a
+form that cannot work.
 
 ---
 
@@ -264,6 +364,11 @@ npx eas-cli build --profile production --platform ios
    file and requires an Expo account login. Run it before the first build.
 2. **Apple Developer** — distribution certificate and an App Store provisioning
    profile for `com.spark.redpanda`. EAS can create and store both.
+   **The App ID must have the Sign in with Apple capability enabled**, and the
+   provisioning profile must be regenerated *after* enabling it: the binary now
+   claims `com.apple.developer.applesignin`, and a profile that does not grant
+   it fails code signing. (Reported as already enabled; re-confirm before the
+   first build, since the profile predates the entitlement.)
 3. **App Store Connect** — privacy nutrition label (account data: email + user
    id; identifiers; usage data; third-party advertising via AdMob — **declare no
    tracking**, see §4), age rating, Indonesian metadata and screenshots, and a
@@ -275,6 +380,12 @@ npx eas-cli build --profile production --platform ios
    API key. `eas.json` has an empty `submit.production`; EAS prompts for these.
 6. **Content licensing** — have documentation ready for the drama catalog
    (guideline 5.2.1). Reviewers request it for video apps.
+7. **Backend environment** — the deployed API needs `APPLE_AUTH_ENABLED=true`
+   and `APPLE_OAUTH_CLIENT_IDS=com.spark.redpanda`. Both fail closed: with the
+   flag off the server binds an inert verifier and answers
+   `503 APPLE_AUTH_DISABLED`, and `env.validation.ts` refuses to boot when the
+   flag is on with no audience configured. Neither is a secret — the bundle id
+   ships in every binary — and no Apple private key is involved.
 
 ---
 
@@ -292,14 +403,24 @@ npx eas-cli build --profile production --platform ios
 - [ ] Run `npx eas-cli init` (§8.1).
 - [ ] Supply the production environment (§3–§6) as EAS environment variables and
       confirm `npm run release:preflight:ios` reports no blockers.
+- [ ] Turn Apple auth on in the deployed backend (§8.7). Until then the button
+      renders and every press ends in `503 APPLE_AUTH_DISABLED` — and, worse,
+      any Apple account created before the flag was set would have no deletion
+      path, which `v1-account-deletion-coverage.ts` treats as a release
+      blocker.
 
 ### Before App Review
 
 - [ ] Complete the privacy nutrition label, declaring **no tracking** while ATT
       stays disabled (§4).
 - [ ] Physical-device QA: portrait ↔ landscape fullscreen video, HLS playback,
-      interstitial open/close, Google sign-in end to end, and account deletion
-      for **both** account types (§6).
+      interstitial open/close, Google **and Apple** sign-in end to end, and
+      account deletion for **all three** account types — password, Google-only
+      and Apple-only (§6). Sign in with Apple cannot be exercised on a
+      simulator against a real App ID, so this one needs hardware.
+- [ ] Apple sign-in **first vs. repeat** authorization on the same device: the
+      first returns a name and email, every later one returns neither. Confirm
+      the profile name and email survive the second sign-in (§2).
 - [ ] Verify every SF Symbol used by `expo-symbols` (11 call sites) resolves at
       iOS 16.4.
 - [ ] Content-licensing documentation ready (§8.6).
@@ -315,7 +436,10 @@ npx eas-cli build --profile production --platform ios
   notification API. Adding one would invite a 5.1.1 rejection for an
   unjustified prompt.
 - **No** `com.anonymous.*` remnants; no stale development team in the project.
-- `ios.entitlements` is empty — Sign in with Apple is **not** generated (§2).
+- **Sign in with Apple entitlement generated and verified** — a clean
+  `npx expo prebuild --platform ios --clean` writes
+  `com.apple.developer.applesignin` (`Default`) into
+  `ios/RedPandaDrama/RedPandaDrama.entitlements` (§2).
 - `PrivacyInfo.xcprivacy` is produced by the CocoaPods step, which a
   `--no-install` prebuild skips. An EAS build runs `pod install`, so it is
   generated there; `expo-modules-autolinking` writes the required-reason API

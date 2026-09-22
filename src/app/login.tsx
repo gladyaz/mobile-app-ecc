@@ -14,11 +14,16 @@ import {
   AuthTextField,
   PROVIDER_BADGES,
 } from '@/features/auth/auth-primitives';
-import { describeGoogleLoginError } from '@/features/auth/provider-error-messages';
+import { AppleSignInButton } from '@/features/auth/apple-sign-in-button';
+import {
+  describeAppleLoginError,
+  describeGoogleLoginError,
+} from '@/features/auth/provider-error-messages';
 import { ApiError } from '@/services/api/client';
+import { isAppleSignInAvailable } from '@/services/auth/apple-sign-in';
 import { isGoogleSignInConfigured } from '@/services/auth/google-sign-in';
 import {
-  isAnyProviderLoginOffered,
+  isAppleLoginOffered,
   isGoogleLoginOffered,
   isWhatsAppLoginOffered,
 } from '@/services/auth/provider-availability';
@@ -52,7 +57,7 @@ const FOOTER_GAP_MAX = 44;
 export default function LoginScreen() {
   const { t } = useTranslation();
   const insets = useSafeAreaInsets();
-  const { login, loginWithGoogle, isAuthenticated, isHydrated } = useAuth();
+  const { login, loginWithGoogle, loginWithApple, isAuthenticated, isHydrated } = useAuth();
   const { showToast } = useToast();
 
   /**
@@ -78,7 +83,38 @@ export default function LoginScreen() {
   const [isSubmitted, setIsSubmitted] = useState(false);
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [isGoogleSubmitting, setIsGoogleSubmitting] = useState(false);
+  const [isAppleSubmitting, setIsAppleSubmitting] = useState(false);
   const [formError, setFormError] = useState<string | null>(null);
+
+  /**
+   * Whether THIS DEVICE can present Sign in with Apple, per Apple itself.
+   *
+   * `null` means "not asked yet", and the button is not rendered on a guess
+   * in either direction. Showing it before the answer arrives would flash a
+   * control that might then vanish; assuming false would hide the method from
+   * every device for the duration of one async call.
+   *
+   * The platform half of the question (`isAppleLoginOffered()`) is
+   * synchronous and gates whether the async one is worth asking at all - so
+   * an Android or web build never schedules this effect's real work.
+   */
+  const [isAppleAvailable, setIsAppleAvailable] = useState<boolean | null>(null);
+
+  useEffect(() => {
+    let isActive = true;
+
+    void (async () => {
+      const available = isAppleLoginOffered() ? await isAppleSignInAvailable() : false;
+
+      if (isActive) {
+        setIsAppleAvailable(available);
+      }
+    })();
+
+    return () => {
+      isActive = false;
+    };
+  }, []);
 
   // A demo build has no backend to register against, and no provider to
   // exchange a token with. Those entry points are hidden rather than left
@@ -90,10 +126,28 @@ export default function LoginScreen() {
   // services/auth/provider-availability.ts for why each one is gated and what
   // turns it back on; nothing about either provider's implementation changes.
   const isBackendAvailable = !isDemoMode();
-  const hasAnyProvider = isBackendAvailable && isAnyProviderLoginOffered();
   const isGoogleVisible = isBackendAvailable && isGoogleLoginOffered();
   const isWhatsAppVisible = isBackendAvailable && isWhatsAppLoginOffered();
+  // Apple additionally waits for the device's own answer - see
+  // `isAppleAvailable`. `=== true` rather than a truthiness test, because
+  // `null` means "still asking" and must not render the button.
+  const isAppleVisible = isBackendAvailable && isAppleAvailable === true;
   const isGoogleReady = isGoogleSignInConfigured();
+
+  /**
+   * Whether to draw the "or continue with" divider at all.
+   *
+   * Derived from the three VISIBLE flags rather than from
+   * `isAnyProviderLoginOffered()`, and the difference is load-bearing now
+   * that Apple's visibility resolves asynchronously: that helper answers the
+   * coarse platform question, so on an iPhone it returns true immediately,
+   * while `isAppleVisible` stays false until the device's own availability
+   * check comes back. Keeping the old helper here would draw a divider and a
+   * heading over an empty space for the width of one async call, and would
+   * leave them stranded permanently on a device that answered "not
+   * available".
+   */
+  const hasAnyProvider = isGoogleVisible || isWhatsAppVisible || isAppleVisible;
 
   const trimmedEmail = email.trim();
   const emailError = isSubmitted
@@ -104,7 +158,7 @@ export default function LoginScreen() {
         : null
     : null;
   const passwordError = isSubmitted && !password ? t('login.passwordRequired') : null;
-  const isBusy = isSubmitting || isGoogleSubmitting;
+  const isBusy = isSubmitting || isGoogleSubmitting || isAppleSubmitting;
 
   const handleBack = useCallback(() => {
     if (router.canGoBack()) {
@@ -194,6 +248,47 @@ export default function LoginScreen() {
     }
   }, [loginWithGoogle, showToast, t]);
 
+  const handleAppleLogin = useCallback(async () => {
+    setFormError(null);
+    setIsAppleSubmitting(true);
+
+    try {
+      const outcome = await loginWithApple();
+
+      switch (outcome.status) {
+        case 'success':
+          router.replace('/profile');
+          showToast(t('login.welcome'));
+
+          return;
+        case 'cancelled':
+          // The viewer dismissed the Apple sheet on purpose. Saying anything
+          // here would be scolding them for it.
+          return;
+        case 'unsupported':
+          // Reachable despite the availability gate: the cached answer can go
+          // stale, and the adapter re-checks immediately before presenting.
+          setFormError(t('login.appleUnavailable'));
+
+          return;
+        default:
+          setFormError(t('login.appleFailed'));
+      }
+    } catch (error) {
+      // A real failure from the backend exchange, distinct from every branch
+      // above (which are outcomes of the native sheet).
+      //
+      // `AUTH_ACCOUNT_LINK_REQUIRED` matters most here and must not be
+      // flattened into "Apple sign-in failed": it means an account already
+      // exists for this Apple address and the only way forward is to sign in
+      // with the existing method and link Apple from Account Security.
+      // Matching email addresses never merge accounts.
+      setFormError(t(describeAppleLoginError(error)));
+    } finally {
+      setIsAppleSubmitting(false);
+    }
+  }, [loginWithApple, showToast, t]);
+
   return (
     <View style={styles.container}>
       <ScrollView
@@ -268,12 +363,30 @@ export default function LoginScreen() {
             <>
               <AuthDivider label={t('login.orContinueWith')} />
 
+              {/* APPLE GOES FIRST. Apple's Human Interface Guidelines require
+                  Sign in with Apple to be displayed at least as prominently as
+                  other sign-in options, and top of the list is the
+                  unambiguous way to satisfy that. It also happens to be the
+                  right default on the platform: on an iPhone it is the
+                  one-tap option, so putting it where the thumb lands first is
+                  what a first-time viewer expects. */}
+              {isAppleVisible ? (
+                <View style={styles.providerBlock}>
+                  <AppleSignInButton
+                    onPress={() => {
+                      void handleAppleLogin();
+                    }}
+                    testID="login-apple"
+                  />
+                </View>
+              ) : null}
+
               {isGoogleVisible ? (
                 <View style={styles.providerBlock}>
                   <AuthProviderButton
                     badge={PROVIDER_BADGES.google}
                     isBusy={isGoogleSubmitting}
-                    isDisabled={isSubmitting}
+                    isDisabled={isSubmitting || isAppleSubmitting}
                     label={t('login.google')}
                     onPress={() => {
                       void handleGoogleLogin();

@@ -1,6 +1,6 @@
 {
   "expo": {
-    "name": "Red Panda Drama",
+    "name": "Red Panda",
     "slug": "mobile-app-ecc",
     "version": "1.0.0",
     "orientation": "default",
@@ -13,8 +13,10 @@
       "buildNumber": "1",
       "supportsTablet": false,
       "infoPlist": {
-        "ITSAppUsesNonExemptEncryption": false
-      }
+        "ITSAppUsesNonExemptEncryption": false,
+        "CFBundleDisplayName": "Red Panda Drama"
+      },
+      "usesAppleSignIn": true
     },
     "android": {
       "adaptiveIcon": {
@@ -78,7 +80,8 @@
           "androidAppId": "ca-app-pub-3940256099942544~3347511713",
           "iosAppId": "ca-app-pub-3940256099942544~1458002511"
         }
-      ]
+      ],
+      "expo-apple-authentication"
     ],
     "experiments": {
       "typedRoutes": true,

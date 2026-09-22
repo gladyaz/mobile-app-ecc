@@ -43,9 +43,9 @@ const PARSE_SOURCE = 'account-deletion-service';
  *
  * ORDER IS PART OF THE CONTRACT: the backend sorts its answer by this list
  * rather than by row order specifically so a client can render the first
- * entry as its default and get a stable one.
+ * entry as its default and get a stable one. (`apple`: backend @ a39794f.)
  */
-export const DELETION_PROOF_METHODS = ['password', 'google', 'whatsapp'] as const;
+export const DELETION_PROOF_METHODS = ['password', 'google', 'whatsapp', 'apple'] as const;
 
 export type DeletionProofMethod = (typeof DELETION_PROOF_METHODS)[number];
 
@@ -53,7 +53,7 @@ export type DeletionProofMethod = (typeof DELETION_PROOF_METHODS)[number];
  * ONE ENDPOINT, ONE DISCRIMINATED PROOF - the same shape the backend's
  * `AccountDeletionDto` uses, and for the same reason: the action, the
  * confirmation semantics, the rate limit and the role rule are identical for
- * all three methods, and only the evidence differs.
+ * every method, and only the evidence differs.
  *
  * A UNION, NOT AN OBJECT OF OPTIONAL FIELDS, so it is not representable for a
  * caller to send a Google deletion carrying a password, or a WhatsApp
@@ -65,7 +65,9 @@ export type DeletionProofMethod = (typeof DELETION_PROOF_METHODS)[number];
 export type DeletionProof =
   | { readonly method: 'password'; readonly currentPassword: string }
   | { readonly method: 'google'; readonly idToken: string }
-  | { readonly method: 'whatsapp'; readonly code: string };
+  | { readonly method: 'whatsapp'; readonly code: string }
+  // `rawNonce` is the preimage of the hash Apple signed into the token.
+  | { readonly method: 'apple'; readonly identityToken: string; readonly rawNonce: string };
 
 /**
  * Which proofs THIS account can produce on THIS server, right now.
@@ -107,8 +109,8 @@ export async function fetchDeletionMethods(): Promise<readonly DeletionProofMeth
  * destructive control is offered, and a malformed one must surface as one
  * legible error rather than as a screen that silently offers nothing.
  *
- * AN UNRECOGNIZED METHOD IS DROPPED, NOT REJECTED. A future fourth proof (an
- * `apple`) is one this build cannot render a panel for, and taking out the
+ * AN UNRECOGNIZED METHOD IS DROPPED, NOT REJECTED. A future proof (say a
+ * `passkey`) is one this build cannot render a panel for, and taking out the
  * whole list - including the methods this client CAN produce - would turn a
  * forward-compatible server into a broken screen. Same policy, and the same
  * reasoning, as `parseAuthIdentities`'s handling of an unfamiliar provider.
@@ -262,5 +264,7 @@ function toProofBody(proof: DeletionProof): Record<string, string> {
       return { method: 'google', idToken: proof.idToken };
     case 'whatsapp':
       return { method: 'whatsapp', code: proof.code };
+    case 'apple':
+      return { method: 'apple', identityToken: proof.identityToken, rawNonce: proof.rawNonce };
   }
 }

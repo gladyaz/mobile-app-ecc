@@ -52,11 +52,22 @@ export type SessionSummary = {
 /**
  * Every login method the app can present. `email` is the built-in
  * email+password credential; `google` and `whatsapp` are the provider
- * logins added in Phase 10B. Deliberately a closed union - the Account
- * Security screen renders one row per member, so an unknown value from the
- * backend is a contract mismatch to surface, not a row to invent.
+ * logins added in Phase 10B; `apple` is Sign in with Apple, added for the
+ * iOS release. Deliberately a closed union - the Account Security screen
+ * renders one row per member, so an unknown value from the backend is a
+ * contract mismatch to surface, not a row to invent.
+ *
+ * `apple` IS A MEMBER ON EVERY PLATFORM, including Android and web, and that
+ * is deliberate. Membership here means "this client knows how to RENDER this
+ * identity", not "this build can create one": an account that linked Apple on
+ * an iPhone must still show that method - correctly labelled, and correctly
+ * counted by the unlink guard - when the same person signs in on Android.
+ * Hiding the row there would tell them they have one fewer way in than they
+ * do, and would let the client offer to unlink their real last method.
+ * Whether the Apple BUTTON is offered is a separate question, answered per
+ * platform by `services/auth/provider-availability.ts`.
  */
-export const AUTH_PROVIDER_IDS = ['email', 'google', 'whatsapp'] as const;
+export const AUTH_PROVIDER_IDS = ['email', 'google', 'whatsapp', 'apple'] as const;
 
 export type AuthProviderId = (typeof AUTH_PROVIDER_IDS)[number];
 
@@ -69,7 +80,7 @@ export type AuthProviderId = (typeof AUTH_PROVIDER_IDS)[number];
  * `email` on the identity routes with a 400, so offering a control for it
  * would be offering an action that cannot succeed.
  */
-export const LINKABLE_AUTH_PROVIDER_IDS = ['google', 'whatsapp'] as const;
+export const LINKABLE_AUTH_PROVIDER_IDS = ['google', 'whatsapp', 'apple'] as const;
 
 export type LinkableAuthProviderId = (typeof LINKABLE_AUTH_PROVIDER_IDS)[number];
 

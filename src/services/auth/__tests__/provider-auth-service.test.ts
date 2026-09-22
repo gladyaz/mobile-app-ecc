@@ -1,8 +1,10 @@
 import { request } from '@/services/api/client';
 import {
+  linkAppleIdentity,
   linkGoogleIdentity,
   linkWhatsAppIdentity,
   listAuthIdentities,
+  loginWithAppleIdentityToken,
   loginWithGoogleIdToken,
   startWhatsAppOtp,
   unlinkAuthIdentity,
@@ -82,6 +84,175 @@ describe('loginWithGoogleIdToken', () => {
     // Third argument is `RequestConfig`; a login endpoint has no session to
     // authenticate with yet, so there must not be one.
     expect(mockedRequest.mock.calls[0][2]).toBeUndefined();
+  });
+});
+
+describe('loginWithAppleIdentityToken', () => {
+  it('posts the identity token AND the raw nonce to /auth/apple', async () => {
+    mockedRequest.mockResolvedValueOnce(buildAuthResponse());
+
+    await loginWithAppleIdentityToken({
+      identityToken: 'apple.identity.token',
+      rawNonce: 'raw-nonce-abc',
+    });
+
+    expect(mockedRequest).toHaveBeenCalledWith('auth/apple', {
+      method: 'POST',
+      headers: JSON_HEADERS,
+      body: JSON.stringify({
+        identityToken: 'apple.identity.token',
+        rawNonce: 'raw-nonce-abc',
+      }),
+    });
+  });
+
+  /**
+   * The token is a signed assertion; the raw nonce is what binds it to THIS
+   * attempt. Sending one without the other would be sending an assertion with
+   * nothing tying it to the request, which is the replay the backend refuses.
+   */
+  it('never omits the raw nonce', async () => {
+    mockedRequest.mockResolvedValueOnce(buildAuthResponse());
+
+    await loginWithAppleIdentityToken({ identityToken: 't', rawNonce: 'n' });
+
+    const body = JSON.parse(
+      (mockedRequest.mock.calls[0][1] as { body: string }).body
+    ) as Record<string, unknown>;
+
+    expect(body.rawNonce).toBe('n');
+  });
+
+  it('includes the first-login name when Apple supplied one', async () => {
+    mockedRequest.mockResolvedValueOnce(buildAuthResponse());
+
+    await loginWithAppleIdentityToken({
+      identityToken: 't',
+      rawNonce: 'n',
+      fullName: 'Ada Lovelace',
+    });
+
+    const body = JSON.parse(
+      (mockedRequest.mock.calls[0][1] as { body: string }).body
+    ) as Record<string, unknown>;
+
+    expect(body.fullName).toBe('Ada Lovelace');
+  });
+
+  /**
+   * OMITTED, NOT NULLED. The backend's DTO marks `fullName` optional; an
+   * explicit empty value would be a claim ("this person has no name") where an
+   * absent key is the truth ("Apple said nothing this time"). The backend only
+   * ever writes the name at account creation, so an absent key on a repeat
+   * sign-in cannot blank an existing one.
+   */
+  it('omits fullName entirely on a repeat sign-in rather than sending null', async () => {
+    mockedRequest.mockResolvedValueOnce(buildAuthResponse());
+
+    await loginWithAppleIdentityToken({ identityToken: 't', rawNonce: 'n' });
+
+    const body = JSON.parse(
+      (mockedRequest.mock.calls[0][1] as { body: string }).body
+    ) as Record<string, unknown>;
+
+    expect(body).not.toHaveProperty('fullName');
+  });
+
+  /**
+   * A client-supplied email would let a caller influence
+   * `assertNoAccountCollision`, which is the check deciding whether an Apple
+   * sign-in may touch an existing account. The backend reads the address out
+   * of the verified token instead, so this client must never send one.
+   */
+  it('never sends an email, which the backend reads from the verified token', async () => {
+    mockedRequest.mockResolvedValueOnce(buildAuthResponse());
+
+    await loginWithAppleIdentityToken({
+      identityToken: 't',
+      rawNonce: 'n',
+      fullName: 'Ada',
+    });
+
+    const body = JSON.parse(
+      (mockedRequest.mock.calls[0][1] as { body: string }).body
+    ) as Record<string, unknown>;
+
+    expect(body).not.toHaveProperty('email');
+  });
+
+  it('returns the session the backend issued', async () => {
+    const response = buildAuthResponse();
+    mockedRequest.mockResolvedValueOnce(response);
+
+    await expect(
+      loginWithAppleIdentityToken({ identityToken: 't', rawNonce: 'n' })
+    ).resolves.toEqual(response);
+  });
+
+  it('does not require auth: this is how a session is obtained', async () => {
+    mockedRequest.mockResolvedValueOnce(buildAuthResponse());
+
+    await loginWithAppleIdentityToken({ identityToken: 't', rawNonce: 'n' });
+
+    // Two arguments only - no `{ requiresAuth: true }` third argument.
+    expect(mockedRequest.mock.calls[0]).toHaveLength(2);
+  });
+});
+
+describe('linkAppleIdentity', () => {
+  it('posts the credential to the authenticated link route', async () => {
+    mockedRequest.mockResolvedValueOnce([]);
+
+    await linkAppleIdentity({ identityToken: 'apple.token', rawNonce: 'nonce-1' });
+
+    expect(mockedRequest).toHaveBeenCalledWith(
+      'auth/identities/apple/link',
+      {
+        method: 'POST',
+        headers: JSON_HEADERS,
+        body: JSON.stringify({ identityToken: 'apple.token', rawNonce: 'nonce-1' }),
+      },
+      { requiresAuth: true }
+    );
+  });
+
+  it('returns the account full updated identity list', async () => {
+    const identities: AuthIdentitySummary[] = [
+      {
+        provider: 'apple',
+        identifier: 'abc@privaterelay.appleid.com',
+        usable: true,
+        canBeUnlinked: true,
+        createdAt: '2026-09-22T00:00:00.000Z',
+        verifiedAt: '2026-09-22T00:00:00.000Z',
+      },
+    ];
+    mockedRequest.mockResolvedValueOnce(identities);
+
+    await expect(
+      linkAppleIdentity({ identityToken: 't', rawNonce: 'n' })
+    ).resolves.toEqual(identities);
+  });
+
+  it('parses an Apple identity row like any other, including a private relay identifier', async () => {
+    mockedRequest.mockResolvedValueOnce([
+      {
+        provider: 'apple',
+        identifier: 'xyz789@privaterelay.appleid.com',
+        usable: true,
+        canBeUnlinked: false,
+        createdAt: '2026-09-22T00:00:00.000Z',
+        verifiedAt: null,
+      },
+    ]);
+
+    const rows = await linkAppleIdentity({ identityToken: 't', rawNonce: 'n' });
+
+    expect(rows[0]).toMatchObject({
+      provider: 'apple',
+      identifier: 'xyz789@privaterelay.appleid.com',
+      verifiedAt: null,
+    });
   });
 });
 

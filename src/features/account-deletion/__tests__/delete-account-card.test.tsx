@@ -8,6 +8,7 @@ import {
   fetchDeletionMethods,
   requestWhatsAppDeletionOtp,
 } from '@/services/auth/account-deletion-service';
+import { isAppleSignInSupported, signInWithApple } from '@/services/auth/apple-sign-in';
 import { signInWithGoogle } from '@/services/auth/google-sign-in';
 import { clearPersistedProgressForIdentity } from '@/stores/series-progress';
 import { clearPersistedInteractionsForIdentity } from '@/stores/video-interactions';
@@ -25,6 +26,17 @@ jest.mock('@/stores/auth', () => ({
 
 jest.mock('@/services/auth/account-deletion-service');
 jest.mock('@/services/auth/google-sign-in');
+jest.mock('@/services/auth/apple-sign-in');
+// Apple's native button cannot render under Jest; this stands in for it.
+jest.mock('@/features/auth/apple-sign-in-button', () => {
+  const { Pressable } = jest.requireActual('react-native');
+
+  return {
+    AppleSignInButton: (props: { onPress: () => void; testID?: string }) => (
+      <Pressable onPress={props.onPress} testID={props.testID} />
+    ),
+  };
+});
 jest.mock('@/stores/video-interactions');
 jest.mock('@/stores/series-progress');
 
@@ -34,6 +46,10 @@ const mockedRequestOtp = requestWhatsAppDeletionOtp as jest.MockedFunction<
 >;
 const mockedDelete = deleteMyAccount as jest.MockedFunction<typeof deleteMyAccount>;
 const mockedGoogleSignIn = signInWithGoogle as jest.MockedFunction<typeof signInWithGoogle>;
+const mockedAppleSignIn = signInWithApple as jest.MockedFunction<typeof signInWithApple>;
+const mockedAppleSupported = isAppleSignInSupported as jest.MockedFunction<
+  typeof isAppleSignInSupported
+>;
 const mockedClearInteractions = clearPersistedInteractionsForIdentity as jest.MockedFunction<
   typeof clearPersistedInteractionsForIdentity
 >;
@@ -61,6 +77,7 @@ beforeEach(() => {
   mockedDelete.mockResolvedValue(undefined);
   mockedRequestOtp.mockResolvedValue(READY_CHALLENGE);
   mockedFetchMethods.mockResolvedValue(['password']);
+  mockedAppleSupported.mockReturnValue(true);
 });
 
 /** Renders and waits for the method list to settle. */
@@ -636,5 +653,67 @@ describe('post-deletion cleanup', () => {
     expect(mockedClearProgress).not.toHaveBeenCalled();
     expect(mockLogout).not.toHaveBeenCalled();
     expect(router.replace).not.toHaveBeenCalledWith('/login');
+  });
+});
+
+describe('Apple re-authentication', () => {
+  it('sends the fresh identity token AND its raw nonce as the proof', async () => {
+    mockedFetchMethods.mockResolvedValue(['apple']);
+    mockedAppleSignIn.mockResolvedValue({
+      status: 'success',
+      identityToken: 'apple-token',
+      rawNonce: 'raw-nonce',
+    });
+
+    const { getByTestId, getByText, queryByTestId } = await renderCard();
+
+    expect(queryByTestId('delete-account-submit')).toBeNull();
+    fireEvent.press(getByTestId('delete-account-apple-button'));
+    await waitFor(() => expect(getByTestId('delete-account-apple-verified')).toBeTruthy());
+    fireEvent.press(getByTestId('delete-account-submit'));
+    await waitFor(() => expect(getByText('Ya, Hapus Akun Saya Selamanya')).toBeTruthy());
+    fireEvent.press(getByText('Ya, Hapus Akun Saya Selamanya'));
+
+    await waitFor(() =>
+      expect(mockedDelete).toHaveBeenCalledWith({
+        method: 'apple',
+        identityToken: 'apple-token',
+        rawNonce: 'raw-nonce',
+      })
+    );
+  });
+
+  it('a cancelled Apple sheet shows no error and deletes nothing', async () => {
+    mockedFetchMethods.mockResolvedValue(['apple']);
+    mockedAppleSignIn.mockResolvedValue({ status: 'cancelled' });
+
+    const { getByTestId, queryByTestId } = await renderCard();
+
+    fireEvent.press(getByTestId('delete-account-apple-button'));
+    await waitFor(() => expect(mockedAppleSignIn).toHaveBeenCalled());
+
+    expect(queryByTestId('delete-account-proof-error')).toBeNull();
+    expect(queryByTestId('delete-account-submit')).toBeNull();
+    expect(mockedDelete).not.toHaveBeenCalled();
+  });
+
+  it('does not offer Apple where the platform cannot produce the proof (Android)', async () => {
+    mockedAppleSupported.mockReturnValue(false);
+    mockedFetchMethods.mockResolvedValue(['google', 'apple']);
+
+    const { getByTestId, queryByTestId } = await renderCard();
+
+    expect(getByTestId('delete-account-google-button')).toBeTruthy();
+    expect(queryByTestId('delete-account-method-picker')).toBeNull();
+    expect(queryByTestId('delete-account-apple-button')).toBeNull();
+  });
+
+  it('an Apple-only account on Android is pointed at support', async () => {
+    mockedAppleSupported.mockReturnValue(false);
+    mockedFetchMethods.mockResolvedValue(['apple']);
+
+    const { getByTestId } = await renderCard();
+
+    expect(getByTestId('delete-account-unavailable')).toBeTruthy();
   });
 });

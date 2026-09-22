@@ -51,6 +51,7 @@ export const DELETION_METHOD_LABELS: Readonly<Record<DeletionProofMethod, string
   password: 'Password',
   google: 'Google',
   whatsapp: 'WhatsApp',
+  apple: 'Apple',
 };
 
 /**
@@ -62,6 +63,7 @@ export const DELETION_METHOD_HINTS: Readonly<Record<DeletionProofMethod, string>
   password: 'Masukkan password akunmu untuk mengonfirmasi penghapusan.',
   google: 'Konfirmasi ulang lewat akun Google yang tertaut ke akun ini.',
   whatsapp: 'Kami kirim kode verifikasi ke nomor WhatsApp yang tertaut ke akun ini.',
+  apple: 'Konfirmasi ulang lewat Apple ID yang tertaut ke akun ini.',
 };
 
 /**
@@ -144,6 +146,18 @@ export function describeGoogleReauthOutcome(
   }
 }
 
+/** The Apple counterpart of `describeGoogleReauthOutcome`. */
+export function describeAppleReauthOutcome(status: 'cancelled' | 'unsupported' | 'failed'): string {
+  switch (status) {
+    case 'cancelled':
+      return '';
+    case 'unsupported':
+      return 'Konfirmasi lewat Apple tidak tersedia di perangkat ini. Hubungi dukungan untuk menghapus akun.';
+    case 'failed':
+      return 'Verifikasi Apple gagal. Coba lagi, atau hubungi dukungan jika terus gagal.';
+  }
+}
+
 /**
  * `POST /users/me/deletion` failures, per method.
  *
@@ -177,6 +191,9 @@ export function describeDeleteAccountError(error: unknown, method: DeletionProof
     case 'INVALID_GOOGLE_TOKEN':
       return 'Verifikasi Google gagal. Coba konfirmasi ulang lewat Google.';
 
+    case 'INVALID_APPLE_TOKEN':
+      return 'Verifikasi Apple gagal. Coba konfirmasi ulang lewat Apple.';
+
     /**
      * ONE MESSAGE FOR FOUR CAUSES, deliberately. The backend answers
      * `INVALID_OTP` for a wrong code, an expired one, an already-used one and
@@ -189,6 +206,10 @@ export function describeDeleteAccountError(error: unknown, method: DeletionProof
       return 'Kode verifikasi salah atau sudah kedaluwarsa. Minta kode baru lalu coba lagi.';
 
     case 'ACCOUNT_DELETION_PROOF_MISMATCH':
+      if (method === 'apple') {
+        return 'Apple ID yang kamu pakai bukan yang tertaut ke akun ini. Coba lagi dengan Apple ID yang benar.';
+      }
+
       return method === 'google'
         ? 'Akun Google yang kamu pilih bukan akun yang tertaut ke akun ini. Coba lagi dan pilih akun Google yang benar.'
         : 'Konfirmasi yang kamu berikan bukan milik akun ini. Coba lagi dengan metode yang tertaut ke akun ini.';

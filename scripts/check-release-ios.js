@@ -58,6 +58,7 @@ const EXPECTED_BUNDLE_IDENTIFIER = 'com.spark.redpanda';
 const GOOGLE_SAMPLE_ADMOB_PUBLISHER = 'ca-app-pub-3940256099942544';
 
 const GOOGLE_SIGN_IN_MODULE = '@react-native-google-signin/google-signin';
+const APPLE_SIGN_IN_MODULE = 'expo-apple-authentication';
 const ADMOB_MODULE = 'react-native-google-mobile-ads';
 
 const GOOGLE_CLIENT_ID_SUFFIX = '.apps.googleusercontent.com';
@@ -204,20 +205,22 @@ if (!isUsableLegalUrl(process.env.EXPO_PUBLIC_ACCOUNT_DELETION_URL)) {
   blocker(
     'EXPO_PUBLIC_ACCOUNT_DELETION_URL is not set to an https URL',
     'Guideline 5.1.1(v) requires an app that supports account creation to let deletion be ' +
-      'STARTED from inside the app. A passwordless account (any Google sign-in) cannot ' +
-      'complete the in-app path - the backend requires the current password and fails closed ' +
-      '- so this URL is the only action src/app/account-data.tsx has to offer it. Without it ' +
-      'that screen falls back to an explanation and no control, which is the shape reviewers ' +
-      'reject.'
+      'STARTED from inside the app. Most accounts now COMPLETE it in-app: the backend ' +
+      'verifies a proof appropriate to the identity (password, a fresh Google ID token, or ' +
+      'a fresh nonce-bound Apple identity token), so a passwordless Google or Apple account ' +
+      'is no longer a dead end. This URL remains the honest fallback for the case that is ' +
+      'still reachable - an account whose only verifiable method this build does not ' +
+      'present, or a server with that provider switched off, where ' +
+      'GET /users/me/deletion/methods returns an empty list. The app then points the viewer at ' +
+      'support (src/features/account-deletion), so this is the public record of how to ask.'
   );
 }
 
 if (!isUsableLegalUrl(process.env.EXPO_PUBLIC_SUPPORT_URL)) {
   blocker(
     'EXPO_PUBLIC_SUPPORT_URL is not set to an https URL',
-    'App Review expects reachable support contact information. Without it the Profile screen ' +
-      'renders no Pusat Bantuan row, and a viewer who cannot resolve something in-app has ' +
-      'nowhere to go. See src/constants/legal.ts.'
+    'App Review expects reachable support contact information. Without it the Help screen ' +
+      'renders no help centre row. See src/constants/support.ts.'
   );
 }
 
@@ -414,6 +417,44 @@ if (!findPlugin(GOOGLE_SIGN_IN_MODULE)) {
     'app.config.js adds it only when EXPO_PUBLIC_GOOGLE_IOS_URL_SCHEME is present in the ' +
       'environment it is evaluated in. Its absence here means the next prebuild writes no ' +
       'CFBundleURLTypes entry, whatever the shell that ran this check believes.'
+  );
+}
+
+
+// ===================== SIGN IN WITH APPLE =====================
+//
+// TWO INDEPENDENT SWITCHES, BOTH REQUIRED, AND THEY FAIL DIFFERENTLY.
+//
+//   `ios.usesAppleSignIn` is what makes prebuild write the
+//   `com.apple.developer.applesignin` ENTITLEMENT. Without it the binary does
+//   not claim the capability, and the sheet fails at runtime on a real device
+//   with an opaque authorization error - after review has already started.
+//
+//   The config plugin is what LINKS the native module. Without it
+//   `AppleAuthentication.isAvailableAsync()` answers false, the login screen
+//   hides the button, and the app silently ships with no Apple sign-in at all
+//   - which is itself a rejection under guideline 4.8 for an app that offers
+//   Google.
+//
+// The first failure is loud and the second is silent, so both are blockers.
+if (ios.usesAppleSignIn !== true) {
+  blocker(
+    'ios.usesAppleSignIn is not true in app.json',
+    'This is the flag that makes `expo prebuild` emit the ' +
+      'com.apple.developer.applesignin entitlement. Without the entitlement the App ID ' +
+      'capability is not claimed by the binary, and Sign in with Apple fails at runtime on ' +
+      'a real device no matter how the App ID is configured in the developer portal.'
+  );
+}
+
+if (!findPlugin(APPLE_SIGN_IN_MODULE)) {
+  blocker(
+    `The ${APPLE_SIGN_IN_MODULE} config plugin is not in the resolved config`,
+    'Without it the native module is not linked, isAvailableAsync() answers false, and the ' +
+      'login screen hides the Apple button - so the build ships with Google sign-in and no ' +
+      'Apple equivalent. App Store Review guideline 4.8 requires an app offering a ' +
+      'third-party social login to offer a privacy-preserving alternative, and Sign in with ' +
+      'Apple is the one this app implements.'
   );
 }
 

@@ -11,6 +11,7 @@ import {
   DELETION_OTP_CODE_LENGTH,
   useAccountDeletion,
 } from '@/features/account-deletion/use-account-deletion';
+import { AppleSignInButton } from '@/features/auth/apple-sign-in-button';
 import type { DeletionProofMethod } from '@/services/auth/account-deletion-service';
 
 /**
@@ -66,6 +67,7 @@ export function DeleteAccountCard() {
   const isAtProofStep =
     selectedMethod === 'password' ||
     (selectedMethod === 'google' && deletion.isGoogleVerified) ||
+    (selectedMethod === 'apple' && deletion.isAppleVerified) ||
     (selectedMethod === 'whatsapp' && deletion.hasRequestedCode);
 
   return (
@@ -136,6 +138,15 @@ export function DeleteAccountCard() {
               isBusy={isDeleting}
               isVerified={deletion.isGoogleVerified}
               onAuthenticate={deletion.authenticateWithGoogle}
+            />
+          ) : null}
+
+          {selectedMethod === 'apple' ? (
+            <ApplePanel
+              isAuthenticating={deletion.isAppleAuthenticating}
+              isBusy={isDeleting}
+              isVerified={deletion.isAppleVerified}
+              onAuthenticate={deletion.authenticateWithApple}
             />
           ) : null}
 
@@ -304,6 +315,36 @@ function GooglePanel({
       )}
     </Pressable>
   );
+}
+
+/**
+ * Step one of the Apple flow. The button is Apple's own, as their guidelines
+ * require; it has no busy state, so a spinner replaces it while the sheet runs.
+ */
+function ApplePanel({
+  isVerified,
+  isAuthenticating,
+  isBusy,
+  onAuthenticate,
+}: {
+  readonly isVerified: boolean;
+  readonly isAuthenticating: boolean;
+  readonly isBusy: boolean;
+  readonly onAuthenticate: () => void;
+}) {
+  if (isVerified) {
+    return (
+      <View style={styles.verifiedRow} testID="delete-account-apple-verified">
+        <Text style={styles.verifiedText}>Apple ID terverifikasi.</Text>
+      </View>
+    );
+  }
+
+  if (isAuthenticating || isBusy) {
+    return <ActivityIndicator color={Palette.text} size="small" />;
+  }
+
+  return <AppleSignInButton onPress={onAuthenticate} testID="delete-account-apple-button" />;
 }
 
 /**

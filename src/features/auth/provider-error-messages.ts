@@ -64,6 +64,38 @@ export function describeGoogleLoginError(error: unknown): TranslationKey {
 }
 
 /**
+ * `POST /auth/apple` failures, as the login screen reports them.
+ *
+ * Shaped exactly like the Google mapper above, with one thing worth calling
+ * out about `INVALID_APPLE_TOKEN`: it covers a MISSING OR MISMATCHED NONCE
+ * as well as a bad signature, wrong audience, wrong issuer and expiry. That
+ * collapse is the backend's deliberate choice (splitting it would tell a
+ * replay attempt which check it had already cleared), so this client must
+ * not try to reconstruct the distinction - and the copy therefore stays
+ * "Apple could not verify that account, try again" rather than guessing.
+ *
+ * `AUTH_ACCOUNT_LINK_REQUIRED` is the branch that must not be generic, for
+ * the same reason as Google's: an account already exists for this address,
+ * and the only way forward is to sign in with the existing method and link
+ * Apple from Account Security. It is RARER on Apple than on Google, because a
+ * Private Relay address collides with nothing - so a viewer who sees it
+ * really does have two accounts, and the copy that sends them to link is
+ * exactly right.
+ */
+export function describeAppleLoginError(error: unknown): TranslationKey {
+  switch (codeOf(error)) {
+    case 'AUTH_ACCOUNT_LINK_REQUIRED':
+      return 'login.appleLinkRequired';
+    case 'APPLE_AUTH_DISABLED':
+      return 'login.appleDisabled';
+    case 'INVALID_APPLE_TOKEN':
+      return 'login.appleRejected';
+    default:
+      return 'login.appleFailed';
+  }
+}
+
+/**
  * `POST /auth/whatsapp/otp/request` failures.
  *
  * The 429 branch comes first and covers both limiters that can produce one:
@@ -145,8 +177,8 @@ export function describeOtpVerifyError(error: unknown): TranslationKey {
  *
  * The two 409s are different facts and get different copy:
  *
- * - `AUTH_IDENTITY_ALREADY_LINKED` - that Google account / phone number
- *   already belongs to a DIFFERENT Short Drama account. The backend never
+ * - `AUTH_IDENTITY_ALREADY_LINKED` - that Google/Apple account or phone
+ *   number already belongs to a DIFFERENT Short Drama account. The backend never
  *   transfers an identity, so the resolution is on the other account, not
  *   this one. This is the security-relevant refusal and the message says
  *   what actually happened.
@@ -174,6 +206,10 @@ export function describeIdentityLinkError(
       return 'login.googleRejected';
     case 'GOOGLE_AUTH_DISABLED':
       return 'login.googleDisabled';
+    case 'INVALID_APPLE_TOKEN':
+      return 'login.appleRejected';
+    case 'APPLE_AUTH_DISABLED':
+      return 'login.appleDisabled';
     case 'WHATSAPP_AUTH_DISABLED':
       return 'whatsapp.disabled';
     case 'INVALID_OTP':

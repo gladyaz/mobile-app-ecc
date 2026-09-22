@@ -422,6 +422,13 @@ const id = {
   'login.googleDisabled': 'Login Google belum aktif di server ini. Pakai email atau WhatsApp dulu.',
   'login.googleLinkRequired':
     'Email ini sudah dipakai akun Red Panda. Masuk dulu dengan cara lamamu, lalu hubungkan Google di Keamanan Akun.',
+  'login.apple': 'Lanjutkan dengan Apple',
+  'login.appleUnavailable': 'Login Apple tidak tersedia di perangkat ini.',
+  'login.appleFailed': 'Login Apple gagal. Coba lagi.',
+  'login.appleRejected': 'Apple tidak bisa memverifikasi akun itu. Coba lagi.',
+  'login.appleDisabled': 'Login Apple belum aktif di server ini. Pakai email atau Google dulu.',
+  'login.appleLinkRequired':
+    'Email ini sudah dipakai akun Red Panda. Masuk dulu dengan cara lamamu, lalu hubungkan Apple di Keamanan Akun.',
 
   'register.title': 'Daftar',
   'register.subtitle': 'Buat akun Red Panda dengan email kamu.',
@@ -473,6 +480,10 @@ const id = {
   'authMethods.email': 'Email & Password',
   'authMethods.google': 'Google',
   'authMethods.whatsapp': 'WhatsApp',
+  // The brand name is not translated in any locale - Apple's guidelines
+  // require the name to appear as "Apple", and the surrounding row labels
+  // (Google, WhatsApp) already follow the same rule.
+  'authMethods.apple': 'Apple',
   'authMethods.linked': 'Terhubung',
   'authMethods.notLinked': 'Belum terhubung',
   'authMethods.unlink': 'Putuskan',
@@ -893,6 +904,13 @@ const en: Copy = {
   'login.googleDisabled': 'Google sign-in is not switched on for this server yet. Use email or WhatsApp for now.',
   'login.googleLinkRequired':
     'An account already uses this email address. Sign in the way you normally do, then link Google from Account Security.',
+  'login.apple': 'Continue with Apple',
+  'login.appleUnavailable': 'Apple sign-in is not available on this device.',
+  'login.appleFailed': 'Apple sign-in failed. Please try again.',
+  'login.appleRejected': 'Apple could not verify that account. Please try again.',
+  'login.appleDisabled': 'Apple sign-in is not switched on for this server yet. Use email or Google for now.',
+  'login.appleLinkRequired':
+    'An account already uses this email address. Sign in the way you normally do, then link Apple from Account Security.',
 
   'register.title': 'Sign up',
   'register.subtitle': 'Create a Red Panda account with your email.',
@@ -944,6 +962,10 @@ const en: Copy = {
   'authMethods.email': 'Email & Password',
   'authMethods.google': 'Google',
   'authMethods.whatsapp': 'WhatsApp',
+  // The brand name is not translated in any locale - Apple's guidelines
+  // require the name to appear as "Apple", and the surrounding row labels
+  // (Google, WhatsApp) already follow the same rule.
+  'authMethods.apple': 'Apple',
   'authMethods.linked': 'Linked',
   'authMethods.notLinked': 'Not linked',
   'authMethods.unlink': 'Unlink',
@@ -1357,6 +1379,13 @@ const zh: Copy = {
   'login.googleDisabled': '本服务器尚未开启谷歌登录，请先使用邮箱或 WhatsApp。',
   'login.googleLinkRequired':
     '该邮箱已被某个账号使用。请先用原来的方式登录，然后在“账号安全”中关联谷歌。',
+  'login.apple': '使用 Apple 继续',
+  'login.appleUnavailable': '此设备暂不支持 Apple 登录。',
+  'login.appleFailed': 'Apple 登录失败，请重试。',
+  'login.appleRejected': 'Apple 无法验证该账号，请重试。',
+  'login.appleDisabled': '本服务器尚未开启 Apple 登录，请先使用邮箱或谷歌。',
+  'login.appleLinkRequired':
+    '该邮箱已被某个账号使用。请先用原来的方式登录，然后在“账号安全”中关联 Apple。',
 
   'register.title': '注册',
   'register.subtitle': '用邮箱创建 Red Panda 账号。',
@@ -1408,6 +1437,10 @@ const zh: Copy = {
   'authMethods.email': '邮箱与密码',
   'authMethods.google': 'Google',
   'authMethods.whatsapp': 'WhatsApp',
+  // The brand name is not translated in any locale - Apple's guidelines
+  // require the name to appear as "Apple", and the surrounding row labels
+  // (Google, WhatsApp) already follow the same rule.
+  'authMethods.apple': 'Apple',
   'authMethods.linked': '已绑定',
   'authMethods.notLinked': '未绑定',
   'authMethods.unlink': '解除绑定',

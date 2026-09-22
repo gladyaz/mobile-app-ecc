@@ -79,7 +79,7 @@ describe('fetchDeletionMethods', () => {
   it('drops an unrecognized method but keeps the ones this build can render', async () => {
     // Forward compatibility: a future fourth provider must not take out the
     // methods this client CAN produce.
-    mockedRequest.mockResolvedValueOnce({ methods: ['password', 'apple'] });
+    mockedRequest.mockResolvedValueOnce({ methods: ['password', 'passkey'] });
 
     await expect(fetchDeletionMethods()).resolves.toEqual(['password']);
   });
@@ -332,6 +332,24 @@ describe('deleteMyAccount - whatsapp', () => {
     await expect(deleteMyAccount({ method: 'whatsapp', code: '123456' })).rejects.toMatchObject({
       status: 409,
       code: 'ACCOUNT_DELETION_METHOD_UNAVAILABLE',
+    });
+  });
+});
+
+describe('the Apple proof', () => {
+  it('names its method and sends the token with its raw nonce', async () => {
+    mockedRequest.mockResolvedValueOnce({ success: true });
+
+    await deleteMyAccount({ method: 'apple', identityToken: 'token', rawNonce: 'nonce' });
+
+    const [path, init] = mockedRequest.mock.calls.at(-1)!;
+
+    expect(path).toBe('users/me/deletion');
+    expect(JSON.parse(String(init?.body))).toEqual({
+      method: 'apple',
+      identityToken: 'token',
+      rawNonce: 'nonce',
+      confirmDeletion: true,
     });
   });
 });

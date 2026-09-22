@@ -42,11 +42,11 @@ beforeEach(() => {
 
 describe('V1 deletion proof contract', () => {
   it('keeps a deletion proof for every V1 sign-in method', () => {
-    // Password, Google and WhatsApp. Dropping one here is the regression that
+    // Password, Google, WhatsApp and Apple. Dropping one here is the regression that
     // creates undeletable accounts, so the manifest and the implementation
     // are pinned to each other rather than each to a literal.
     expect([...DELETION_PROOF_METHODS]).toEqual(V1_DELETION_PROOF_METHODS);
-    expect(V1_DELETION_PROOF_METHODS).toEqual(['password', 'google', 'whatsapp']);
+    expect(V1_DELETION_PROOF_METHODS).toEqual(['password', 'google', 'whatsapp', 'apple']);
   });
 
   it('declares every deletion endpoint exactly once, with a named owning module', () => {
@@ -87,7 +87,7 @@ describe('deletion methods wire contract', () => {
   });
 
   it('drops an unrecognized future method instead of refusing the whole list', async () => {
-    mockedRequest.mockResolvedValue({ methods: ['google', 'apple'] });
+    mockedRequest.mockResolvedValue({ methods: ['google', 'passkey'] });
 
     await expect(fetchDeletionMethods()).resolves.toEqual(['google']);
   });

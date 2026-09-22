@@ -432,7 +432,12 @@ export const V1_ACCOUNT_DELETION_ENDPOINTS: readonly V1Endpoint[] = [
  * sign-in method V1 offers. Pinned against the implementation's own
  * `DELETION_PROOF_METHODS`, which is also the order the screen defaults to.
  */
-export const V1_DELETION_PROOF_METHODS: readonly string[] = ['password', 'google', 'whatsapp'];
+export const V1_DELETION_PROOF_METHODS: readonly string[] = [
+  'password',
+  'google',
+  'whatsapp',
+  'apple',
+];
 
 /* -------------------------------------------------------------------------
  * REWARDS

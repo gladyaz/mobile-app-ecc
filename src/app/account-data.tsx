@@ -1,30 +1,21 @@
 import { router } from 'expo-router';
 import { SymbolView } from 'expo-symbols';
 import { useCallback, useEffect, useState } from 'react';
-import {
-  ActivityIndicator,
-  Pressable,
-  ScrollView,
-  StyleSheet,
-  Text,
-  TextInput,
-  View,
-} from 'react-native';
+import { ActivityIndicator, Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
 
-import { ConfirmDialog } from '@/components/confirm-dialog';
 import { FontFamily, Palette, Radius } from '@/constants/theme';
+import { DeleteAccountCard } from '@/features/account-deletion/delete-account-card';
 import { ApiError } from '@/services/api/client';
-import { deleteMyAccount } from '@/services/auth/account-deletion-service';
 import { exportMyData } from '@/services/export/export-service';
-import { clearPersistedProgressForIdentity } from '@/stores/series-progress';
 import { useAuth } from '@/stores/auth';
-import { clearPersistedInteractionsForIdentity } from '@/stores/video-interactions';
 import type { UserExport } from '@/types/export';
 
 /**
- * Phase 12, work unit 12C-M1: "Data & Privasi" screen - hosts the two
- * personal-data-lifecycle actions the backend now exposes (`GET
- * /users/me/export`, `POST /users/me/deletion`).
+ * "Data & Privasi" - hosts the two personal-data-lifecycle actions the
+ * backend exposes: `GET /users/me/export` (owned by this file) and account
+ * deletion (owned by `features/account-deletion`, which now spans three
+ * routes and three provider flows rather than the single password field this
+ * screen used to render inline).
  *
  * DELIBERATELY a separate screen from `src/app/account-security.tsx`, not a
  * third section bolted onto it. `account-security.tsx`'s own scope note
@@ -50,34 +41,8 @@ function describeExportError(error: unknown): string {
   return 'Gagal mengekspor data. Periksa koneksi kamu dan coba lagi.';
 }
 
-/**
- * Maps the three distinct backend failure modes for account deletion to
- * three distinct, actionable messages - a wrong password, a privileged
- * (non-"user") account, and a rate limit are different situations for the
- * user and must never collapse into one generic "something went wrong"
- * message. A 400 (malformed confirmation payload) can never actually occur
- * from this screen - `deleteMyAccount()` always sends the literal boolean
- * `true` - so it falls into the generic fallback below along with any other
- * unexpected failure (network, 500, etc.).
- */
-function describeDeleteAccountError(error: unknown): string {
-  if (error instanceof ApiError && error.code === 'INVALID_CREDENTIALS') {
-    return 'Password saat ini salah.';
-  }
-
-  if (error instanceof ApiError && error.code === 'ACCOUNT_DELETION_FORBIDDEN') {
-    return 'Akun ini tidak bisa dihapus sendiri. Jenis akun ini memerlukan proses penghapusan khusus.';
-  }
-
-  if (error instanceof ApiError && error.status === 429) {
-    return 'Terlalu banyak percobaan. Untuk keamanan akunmu, coba lagi dalam 15 menit.';
-  }
-
-  return 'Gagal menghapus akun. Periksa koneksi kamu dan coba lagi.';
-}
-
 export default function AccountDataScreen() {
-  const { isAuthenticated, isHydrated, logout, user } = useAuth();
+  const { isAuthenticated, isHydrated } = useAuth();
 
   useEffect(() => {
     if (isHydrated && !isAuthenticated) {
@@ -103,69 +68,6 @@ export default function AccountDataScreen() {
       setIsExporting(false);
     }
   }, []);
-
-  // ---- Delete my account ----
-  const [deletePassword, setDeletePassword] = useState('');
-  const [isDeleteSubmitted, setIsDeleteSubmitted] = useState(false);
-  const [isDeleteConfirmVisible, setIsDeleteConfirmVisible] = useState(false);
-  const [isDeleting, setIsDeleting] = useState(false);
-  const [deleteError, setDeleteError] = useState<string | null>(null);
-
-  const deletePasswordError =
-    isDeleteSubmitted && !deletePassword ? 'Password saat ini wajib diisi' : null;
-
-  const handleRequestDelete = useCallback(() => {
-    setIsDeleteSubmitted(true);
-
-    if (!deletePassword) {
-      return;
-    }
-
-    setDeleteError(null);
-    setIsDeleteConfirmVisible(true);
-  }, [deletePassword]);
-
-  const handleConfirmDelete = useCallback(async () => {
-    setIsDeleting(true);
-    setDeleteError(null);
-
-    // Captured BEFORE any cleanup/logout touches `user` - this is the
-    // identity whose locally-cached per-user data must be purged on
-    // success. See `clearPersistedInteractionsForIdentity`/
-    // `clearPersistedProgressForIdentity`'s doc comments for why this is
-    // necessary in addition to (not instead of) `logout()`.
-    const deletedUserId = user?.id;
-
-    try {
-      await deleteMyAccount(deletePassword);
-
-      // Deletion succeeded: the account no longer exists, so every token
-      // this device holds for it is now dead, AND any locally-cached
-      // per-user data for it must not linger either (there is no future
-      // login as this account to ever reclaim it). Order: purge the
-      // deleted identity's cached data FIRST (while its id is still in
-      // hand), THEN run the same full local sign-out
-      // `account-security.tsx`'s logout-all flow already established
-      // (`useAuth().logout()` + redirect to `/login`) - reusing that exact
-      // path rather than inventing a second one.
-      if (deletedUserId) {
-        await Promise.all([
-          clearPersistedInteractionsForIdentity(deletedUserId),
-          clearPersistedProgressForIdentity(deletedUserId),
-        ]);
-      }
-
-      setIsDeleteConfirmVisible(false);
-      setDeletePassword('');
-      setIsDeleteSubmitted(false);
-      await logout();
-      router.replace('/login');
-    } catch (error) {
-      setDeleteError(describeDeleteAccountError(error));
-    } finally {
-      setIsDeleting(false);
-    }
-  }, [deletePassword, logout, user]);
 
   if (!isHydrated || !isAuthenticated) {
     return null;
@@ -252,63 +154,14 @@ export default function AccountDataScreen() {
           ) : null}
         </View>
 
-        {/* Danger zone: delete account */}
-        <View style={[styles.card, styles.dangerCard]}>
-          <Text style={styles.sectionTitle}>Hapus Akun</Text>
-          <Text style={styles.sectionCaption}>
-            Tindakan ini bersifat PERMANEN dan TIDAK BISA DIBATALKAN. Seluruh datamu - video yang
-            disukai, disimpan, progres tontonan, dan akses premium - akan langsung dihapus dan
-            tidak dapat dipulihkan.
-          </Text>
-
-          <View style={styles.field}>
-            <Text style={styles.label}>Password Saat Ini</Text>
-            <TextInput
-              editable={!isDeleting}
-              onChangeText={setDeletePassword}
-              placeholder="••••••••"
-              placeholderTextColor={Palette.textMuted}
-              secureTextEntry
-              style={[styles.input, deletePasswordError && styles.inputError]}
-              testID="delete-account-password-input"
-              value={deletePassword}
-            />
-            {deletePasswordError ? (
-              <Text style={styles.errorText}>{deletePasswordError}</Text>
-            ) : null}
-          </View>
-
-          <Pressable
-            accessibilityRole="button"
-            disabled={isDeleting}
-            onPress={handleRequestDelete}
-            style={({ pressed }) => [styles.dangerButton, pressed && styles.buttonPressed]}
-            testID="delete-account-submit">
-            <Text style={styles.dangerButtonText}>Hapus Akun Saya</Text>
-          </Pressable>
-        </View>
+        {/* Danger zone: delete account. The whole flow - which proofs this
+            account can produce, gathering the one it uses, the irreversible
+            confirmation, and the post-deletion cleanup - lives in
+            `features/account-deletion`, because it is now three provider
+            flows rather than one password field. This screen keeps only what
+            it is: the place both personal-data actions live. */}
+        <DeleteAccountCard />
       </ScrollView>
-
-      <ConfirmDialog
-        cancelLabel="Batal"
-        confirmLabel="Ya, Hapus Akun Saya Selamanya"
-        isConfirming={isDeleting}
-        isDestructive
-        message={
-          deleteError
-            ? `${deleteError} Tekan tombol di bawah untuk mencoba lagi.`
-            : 'Tindakan ini PERMANEN dan TIDAK BISA DIBATALKAN. Akun beserta seluruh datamu akan dihapus sekarang juga.'
-        }
-        onCancel={() => {
-          setIsDeleteConfirmVisible(false);
-          setDeleteError(null);
-        }}
-        onConfirm={() => {
-          void handleConfirmDelete();
-        }}
-        title="Hapus Akun Secara Permanen?"
-        visible={isDeleteConfirmVisible}
-      />
     </View>
   );
 }
@@ -354,9 +207,6 @@ const styles = StyleSheet.create({
     borderRadius: Radius.xl,
     backgroundColor: Palette.surface,
   },
-  dangerCard: {
-    borderColor: 'rgba(239, 68, 68, 0.35)',
-  },
   sectionTitle: {
     fontSize: 15,
     fontFamily: FontFamily.extraBold,
@@ -368,34 +218,6 @@ const styles = StyleSheet.create({
     lineHeight: 17,
     fontFamily: FontFamily.regular,
     color: Palette.textMuted,
-  },
-  field: {
-    gap: 7,
-  },
-  label: {
-    fontSize: 12,
-    fontFamily: FontFamily.bold,
-    letterSpacing: 0.3,
-    color: Palette.textSecondary,
-  },
-  input: {
-    height: 48,
-    paddingHorizontal: 14,
-    borderRadius: Radius.lg,
-    borderWidth: 1,
-    borderColor: Palette.border,
-    backgroundColor: Palette.background,
-    fontSize: 14,
-    fontFamily: FontFamily.regular,
-    color: Palette.text,
-  },
-  inputError: {
-    borderColor: Palette.error,
-  },
-  errorText: {
-    fontSize: 11.5,
-    fontFamily: FontFamily.semiBold,
-    color: Palette.error,
   },
   primaryButton: {
     height: 48,
@@ -459,19 +281,6 @@ const styles = StyleSheet.create({
     lineHeight: 16,
     fontFamily: FontFamily.regular,
     color: Palette.textSecondary,
-  },
-  dangerButton: {
-    height: 48,
-    alignItems: 'center',
-    justifyContent: 'center',
-    borderRadius: Radius.lg,
-    borderWidth: 1,
-    borderColor: Palette.error,
-  },
-  dangerButtonText: {
-    fontSize: 13.5,
-    fontFamily: FontFamily.bold,
-    color: Palette.error,
   },
   buttonPressed: {
     opacity: 0.75,

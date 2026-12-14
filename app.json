@@ -1,6 +1,6 @@
 {
   "expo": {
-    "name": "mobile-app-ecc",
+    "name": "Red Panda",
     "slug": "mobile-app-ecc",
     "version": "1.0.0",
     "orientation": "default",
@@ -8,31 +8,68 @@
     "scheme": "mobileappecc",
     "userInterfaceStyle": "automatic",
     "ios": {
-      "icon": "./assets/expo.icon",
-      "bundleIdentifier": "com.anonymous.mobile-app-ecc"
+      "icon": "./assets/images/icon.png",
+      "bundleIdentifier": "com.spark.redpanda",
+      "buildNumber": "2",
+      "supportsTablet": false,
+      "infoPlist": {
+        "ITSAppUsesNonExemptEncryption": false,
+        "CFBundleDisplayName": "Red Panda Drama"
+      },
+      "usesAppleSignIn": true
     },
     "android": {
       "adaptiveIcon": {
-        "backgroundColor": "#E6F4FE",
+        "backgroundColor": "#0F0C0B",
         "foregroundImage": "./assets/images/android-icon-foreground.png",
         "backgroundImage": "./assets/images/android-icon-background.png",
         "monochromeImage": "./assets/images/android-icon-monochrome.png"
       },
       "predictiveBackGestureEnabled": false,
-      "package": "com.anonymous.mobileappecc"
+      "package": "com.spark.redpanda",
+      "versionCode": 1,
+      "allowBackup": false,
+      "blockedPermissions": [
+        "android.permission.SYSTEM_ALERT_WINDOW",
+        "android.permission.READ_EXTERNAL_STORAGE",
+        "android.permission.WRITE_EXTERNAL_STORAGE"
+      ]
     },
     "web": {
       "output": "static",
       "favicon": "./assets/images/favicon.png"
     },
     "plugins": [
+      [
+        "expo-build-properties",
+        {
+          "android": {
+            "kotlinVersion": "2.2.21"
+          }
+        }
+      ],
+      [
+        "./plugins/with-root-kotlin-gradle-plugin",
+        {
+          "version": "2.2.21"
+        }
+      ],
+      "./plugins/with-lan-cleartext-demo",
+      "./plugins/with-android-data-extraction-rules",
+      "./plugins/with-android-release-signing",
+      [
+        "expo-secure-store",
+        {
+          "configureAndroidBackup": false
+        }
+      ],
       "expo-router",
       [
         "expo-splash-screen",
         {
-          "backgroundColor": "#208AEF",
+          "backgroundColor": "#0F0C0B",
           "image": "./assets/images/splash-icon.png",
-          "imageWidth": 76
+          "imageWidth": 180
         }
       ],
       "expo-video",
@@ -43,11 +80,19 @@
           "androidAppId": "ca-app-pub-3940256099942544~3347511713",
           "iosAppId": "ca-app-pub-3940256099942544~1458002511"
         }
-      ]
+      ],
+      "expo-apple-authentication"
     ],
     "experiments": {
       "typedRoutes": true,
       "reactCompiler": true
-    }
+    },
+    "extra": {
+      "router": {},
+      "eas": {
+        "projectId": "38f72a24-0255-47e8-9070-bb5ab37b8299"
+      }
+    },
+    "owner": "mcnasia"
   }
 }

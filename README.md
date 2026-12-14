@@ -15,7 +15,7 @@ Mobile app for Mandarin/Chinese short drama videos with Indonesian subtitles. Th
 ## Current Features
 
 - Expo Router navigation with Home, Discover, Saved, and Profile tabs.
-- Login screen with dummy local auth state.
+- Production-shaped auth surface: email + password, Google, and WhatsApp OTP, all on one login screen, plus a dedicated email registration screen (see "Authentication" below).
 - Profile guest/login/logout flow.
 - Vertical short-drama feed on Home.
 - Real video playback with `expo-video`.
@@ -77,6 +77,24 @@ EXPO_PUBLIC_USE_MOCK_DATA=false
 
 - `EXPO_PUBLIC_API_BASE_URL` - base URL of the NestJS backend.
 - `EXPO_PUBLIC_USE_MOCK_DATA` - set to `true` to force the app to use the bundled mock data instead of the backend, even if the backend URL is set. Useful for UI-only work without the backend running.
+- `EXPO_PUBLIC_HLS_PLAYBACK_ENABLED` - Slice 11R (mobile AUTO adaptive HLS playback) HLS playback enable/disable flag (a kill switch, **not** a prefer-MP4 fallback - an HLS-ready video has no client-side MP4 to fall back to). Defaults to HLS enabled when unset; set to `false` to DISABLE HLS playback - an HLS-shaped authorization then resolves to the existing "Video unavailable" state instead of playing, while every legacy/MP4 video is unaffected. See `src/services/videos/hls-playback-flag.ts`.
+- `EXPO_PUBLIC_GOOGLE_WEB_CLIENT_ID` / `EXPO_PUBLIC_GOOGLE_IOS_CLIENT_ID` / `EXPO_PUBLIC_GOOGLE_IOS_URL_SCHEME` - Google Sign-In configuration. These are OAuth **client IDs**, which are public identifiers that ship in every app binary by design, not secrets - but they are project-specific, so they come from the environment and none is committed. With them unset the Google button reports a clear "not configured" message instead of failing mysteriously. See "Authentication" below and `.env.example`.
+
+### Authentication
+
+Three login methods, all landing in the same session store (`src/stores/auth.tsx`), with the app's own access/refresh pair as the only session authority:
+
+1. **Email + password** - `POST /auth/login`. It only logs in. It does **not** create an account: the earlier "login silently registers you if the credentials don't match" fallback was removed in Phase 10B, because a mistyped password created a second, empty account.
+2. **Google** - the native sheet (`@react-native-google-signin/google-signin`) returns a one-shot Google ID token, which is exchanged for a Short Drama session at `POST /auth/providers/google`. The Google token is never persisted and is never the session.
+3. **WhatsApp OTP** - phone number (normalized to E.164, Indonesia-first) → `POST /auth/providers/whatsapp/start` → 6-digit code → `POST /auth/providers/whatsapp/verify` → ordinary session.
+
+Creating an account is explicit, on its own screen (`src/app/register.tsx`), reached from the login screen's "Daftar dengan email" link.
+
+**Google setup.** The library cannot run in Expo Go - it needs a development build (`npx expo run:android` / `npx expo run:ios`, or an EAS dev build). Set `EXPO_PUBLIC_GOOGLE_WEB_CLIENT_ID` (the ID token is issued against the *web* client on both platforms) and, for iOS, `EXPO_PUBLIC_GOOGLE_IOS_CLIENT_ID` plus `EXPO_PUBLIC_GOOGLE_IOS_URL_SCHEME` (the reversed iOS client ID). The URL scheme is read at **build** time by `app.config.js`: with it unset, the Google config plugin is skipped entirely and the build prints why - Android still works, iOS does not, until it is set and the app is prebuilt again.
+
+**Web.** The Google native module is excluded from the Expo Web bundle at build time by the `google-sign-in.web.ts` platform split (the same pattern the AdMob adapter uses), and the login screen hides the Google button where it cannot be presented. `src/services/auth/__tests__/google-web-import-boundary.test.ts` fails if that boundary is ever broken.
+
+**Backend status.** The three provider endpoints above, plus `GET /auth/methods` / `DELETE /auth/methods/:provider` behind the Account Security screen's "Metode Login" card, are **provisional**: implemented and tested on the mobile side, not yet landed on the backend. They live in exactly one client module (`src/services/auth/provider-auth-service.ts`) so reconciling them is a bounded edit. See [docs/api-contract.md](docs/api-contract.md) for the checklist.
 
 ### Running Backend and Mobile Together
 
@@ -195,9 +213,9 @@ On Android, the JS runtime pauses while `VideoView` is in fullscreen (documented
 
 - Episodes are grouped into series client-side, derived from the already-fetched video catalog by `seriesId` (`src/services/videos/series-service.ts`). No new backend endpoint was added; `seriesId` already existed on backend video responses and is now preserved by the mobile mapper instead of being dropped.
 - `/series/[id]` (`src/app/series/[id].tsx`) shows the series cover, title, category, channel, description, episode count, a Play/Continue Watching button, and the episode list with Free/Premium badges.
-- Access rule: episodes 1-5 are free, episode 6 onward is premium (`FREE_EPISODE_LIMIT` in `series-service.ts`). **No real payment, subscription, credit balance, or purchase flow is implemented.** Selecting a premium episode shows a preview modal ("Episode ini termasuk konten premium.") with "Segera Hadir" and "Kembali ke Episode Gratis" actions only.
+- Access rule: each episode's free/premium state is read from the backend's `accessTier` field (`VideoResponseDto.accessTier`, backend commit 2f285d1) and copied onto the episode by `toEpisode` in `series-service.ts`. The client no longer derives it from the episode number - the retired `FREE_EPISODE_LIMIT`/`getEpisodeAccessType` rule is gone - so an admin override that makes an early episode premium or a late episode free is honoured, and the lock always agrees with what `GET /videos/:id/stream` will allow. **No real payment, subscription, credit balance, or purchase flow is implemented.** Selecting a premium episode shows a preview modal ("Episode ini termasuk konten premium.") with "Segera Hadir" and "Kembali ke Episode Gratis" actions only.
 - Selecting a free episode returns to Home with the episode's `videoId` as a route param; Home scrolls the existing feed to it and plays it there — there is no second, dedicated player screen, so only one video ever plays at a time.
-- `DramaFeedItem` has an "Episode Berikutnya" (Next Episode) control that follows the same free/premium rule.
+- `DramaFeedItem` has an "Episode Berikutnya" (Next Episode) control that reads the same backend-sourced access state.
 - Last-watched episode per series, including playback position, is persisted locally (`src/stores/series-progress.tsx`, `SeriesProgressProvider`) — see "Local Persistence" below. Selected series/episode are ordinary route params and local component state, not global state.
 
 ## Local Persistence (Phase 7A)
@@ -222,13 +240,40 @@ On Android, the JS runtime pauses while `VideoView` is in fullscreen (documented
 
 ## Current Limitations
 
-- Auth is dummy/local; it's now persisted on-device (see "Local Persistence" above) but is still not real, secure production authentication.
-- Like/save state is local only, persisted on-device, but not synced to the backend.
-- Processing History still reads local mock data (not backend-connected in this phase).
-- Video playback in development requires the backend's `playbackUrl` to resolve to a reachable server — see "Local Company Video Playback" below if you're serving raw files locally rather than through the backend.
-- No real upload or production video storage/CDN integration exists yet.
-- Premium episode access is a display-only rule (episode 6+); there is no payment, subscription, credit, or purchase system.
-- Series progress (last-watched episode + playback position) is persisted on-device only; it is not synced across devices or to any backend/database.
+Last reconciled against the code on 2026-08-24, during the Play Store V1
+release-hardening pass. Several entries previously listed here were stale — the
+backend work they described has since landed.
+
+**Sign-in.** Email + password works end to end against the real backend. Google
+sign-in is complete on the mobile side but is only OFFERED when the build
+carries `EXPO_PUBLIC_GOOGLE_WEB_CLIENT_ID`, and the backend keeps it behind
+`GOOGLE_AUTH_ENABLED` with an allowlist; no live Google credential has been
+exercised yet. WhatsApp OTP is complete on the mobile side and deliberately NOT
+offered — the backend cannot enable it in production (only a `fake` driver
+exists, and the process refuses to boot with WhatsApp enabled outside
+development/test). See `src/services/auth/provider-availability.ts`.
+
+**Premium access.** The backend is authoritative: every episode carries a
+resolved `accessTier`, and `GET /videos/:id/stream` refuses a premium episode
+without an entitlement. There is still no payment, subscription or purchase flow
+of any kind, and V1 deliberately ships none — the app is free, monetized by ads.
+Points earned in Rewards are the only route to a premium entitlement.
+
+**Not connected to any backend.** Processing History (`/processing`) renders
+bundled fixture rows and always has. It is now gated to development builds only
+(`src/services/debug/internal-screens.ts`) and is unreachable in any shipped
+artifact, including by deep link.
+
+**No production backend exists yet.** There is no deployed HTTPS origin for this
+app anywhere in this repository or its history, so every build today points at a
+LAN address. `npm run release:preflight` refuses a build configured that way.
+
+**No upload path.** There is no in-app upload; production video storage/CDN is
+backend-side and out of scope for this client.
+
+For the full, evidence-backed release picture — what is done, what is blocked,
+and what a human has to do outside this repository — see
+[docs/release-readiness-android.md](docs/release-readiness-android.md).
 
 ## API Contract
 
@@ -240,8 +285,15 @@ Real company videos should live in backend/internal storage, not inside this mob
 
 ## Next Planned Tasks
 
-- Real auth/JWT support.
-- Connect likes/saves to the backend.
-- Connect Processing History to the backend.
-- Uploaded videos list.
-- Production video storage/CDN.
+The immediate target is the Google Play Store V1 release: Android, free install,
+AdMob interstitials, no payment. The remaining work is external rather than in
+this repository — a deployed HTTPS backend, a release keystore, Google Cloud
+OAuth clients, real AdMob ids, a published privacy policy and account-deletion
+page, and a Play Console listing. `npm run release:preflight` reports the
+current blocker list, and
+[docs/release-readiness-android.md](docs/release-readiness-android.md) explains
+each one and what closes it.
+
+Deferred past V1: in-app password reset, Google and WhatsApp as user-visible
+sign-in methods, banner/rewarded ad formats, uploaded-videos list, verified
+Android App Links, and iOS.

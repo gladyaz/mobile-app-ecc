@@ -1,11 +1,29 @@
+import { isValidAuthResponse } from '@/services/auth/auth-response-contract';
 import {
   clearTokensAndNotify,
+  getSessionGeneration,
   getTokens,
   setTokensAndNotify,
 } from '@/services/auth/token-store';
-import type { AuthResponse } from '@/types/auth';
 
 const HTTP_NO_CONTENT = 204;
+
+/**
+ * How long a single request may wait before it is abandoned.
+ *
+ * `fetch` has no default timeout. Without one, a host that RESOLVES but never
+ * answers - the LAN backend after the laptop sleeps, a captive portal, a
+ * production origin behind a wedged load balancer - leaves the promise pending
+ * forever, and every screen that awaited it keeps its spinner permanently. The
+ * app has honest error states for a refused connection and shows none of them
+ * for a silent one, which reads to a viewer as a frozen app rather than a
+ * failed request.
+ *
+ * 20s is deliberately generous: it is a ceiling on hanging, not a latency
+ * budget. A cold backend on a slow mobile connection must still be able to
+ * answer inside it.
+ */
+const REQUEST_TIMEOUT_MS = 20_000;
 
 export class ApiError extends Error {
   readonly status: number;
@@ -91,14 +109,16 @@ export type RequestConfig = {
   readonly requiresAuth?: boolean;
 };
 
-function buildAuthHeader(): Record<string, string> {
-  const tokens = getTokens();
+function readAccessToken(): string | undefined {
+  return getTokens()?.accessToken;
+}
 
-  if (!tokens?.accessToken) {
+function buildAuthHeader(accessToken: string | undefined): Record<string, string> {
+  if (!accessToken) {
     return {};
   }
 
-  return { Authorization: `Bearer ${tokens.accessToken}` };
+  return { Authorization: `Bearer ${accessToken}` };
 }
 
 function isInvalidAccessTokenError(error: unknown): boolean {
@@ -127,7 +147,35 @@ function isInvalidAccessTokenError(error: unknown): boolean {
  * `request()` avoids the cycle entirely while keeping the exact same
  * network contract.
  */
+/**
+ * The refresh currently in flight, shared by every caller that arrives while it
+ * runs.
+ *
+ * Without this, a launch with an expired access token is a race the app loses.
+ * `_layout.tsx` mounts the entitlement, interactions and progress providers
+ * together, so three authenticated requests go out at once, all get 401, and
+ * all call this function. Each then POSTs `auth/refresh` with the SAME refresh
+ * token - and the backend rotates refresh tokens, so the first rotation
+ * invalidates the token the other two are still spending. Their refreshes fail,
+ * `clearTokensAndNotify()` runs, and a perfectly valid session is force-signed-
+ * out at launch. Sharing one rotation makes the outcome the same whether one
+ * request or ten hit the window.
+ */
+let refreshInFlight: Promise<boolean> | null = null;
+
 async function attemptTokenRefresh(): Promise<boolean> {
+  if (refreshInFlight) {
+    return refreshInFlight;
+  }
+
+  refreshInFlight = runTokenRefresh().finally(() => {
+    refreshInFlight = null;
+  });
+
+  return refreshInFlight;
+}
+
+async function runTokenRefresh(): Promise<boolean> {
   const currentRefreshToken = getTokens()?.refreshToken;
 
   if (!currentRefreshToken) {
@@ -137,15 +185,29 @@ async function attemptTokenRefresh(): Promise<boolean> {
   }
 
   try {
-    const authResponse = await request<AuthResponse>('auth/refresh', {
+    const payload = await request<unknown>('auth/refresh', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ refreshToken: currentRefreshToken }),
     });
 
+    // VALIDATED, NOT CAST. A rotation that came back without a usable
+    // `refreshToken` used to be stored anyway: the store held `undefined`,
+    // the app stayed on screen, and the NEXT 401 found nothing to rotate and
+    // signed the viewer out - one expired access token turned into a lost
+    // session, with the real cause a request earlier. Treating a malformed
+    // rotation as a failed one is both truthful and what the caller already
+    // handles, since `false` is the answer it takes for "this session is
+    // over". See services/auth/auth-response-contract.ts.
+    if (!isValidAuthResponse(payload)) {
+      clearTokensAndNotify();
+
+      return false;
+    }
+
     setTokensAndNotify({
-      accessToken: authResponse.accessToken,
-      refreshToken: authResponse.refreshToken,
+      accessToken: payload.accessToken,
+      refreshToken: payload.refreshToken,
     });
 
     return true;
@@ -186,23 +248,52 @@ export async function request<TResponse>(
   }
 
   const url = `${baseUrl}/${normalizePath(path)}`;
+
+  // Pinned BEFORE the request is sent, and both compared again before any
+  // refresh. The generation identifies WHO the request was made for; the token
+  // identifies WHICH credential it carried. The refresh branch below needs both
+  // to tell "somebody else signed in" apart from "a sibling request already
+  // rotated my session's token", which are opposite situations that look
+  // identical if you only compare tokens.
+  const sentAccessToken = requiresAuth ? readAccessToken() : undefined;
+  const sentSessionGeneration = getSessionGeneration();
+
+  const abortController = new AbortController();
+  const timeoutId = setTimeout(() => {
+    abortController.abort();
+  }, REQUEST_TIMEOUT_MS);
+
   let response: Response;
 
   try {
     response = await fetch(url, {
       ...options,
+      signal: abortController.signal,
       headers: {
         Accept: 'application/json',
-        ...(requiresAuth ? buildAuthHeader() : {}),
+        ...(requiresAuth ? buildAuthHeader(sentAccessToken) : {}),
         ...options?.headers,
       },
     });
   } catch (error) {
+    // An abort is the timeout firing, not a refused connection. Both are
+    // network failures to a caller, but only one of them is worth telling a
+    // viewer to check their connection about, so they get distinct codes.
+    if (abortController.signal.aborted) {
+      throw new ApiError(
+        0,
+        'TIMEOUT',
+        `Request timed out after ${REQUEST_TIMEOUT_MS}ms.`
+      );
+    }
+
     throw new ApiError(
       0,
       'NETWORK_ERROR',
       error instanceof Error ? error.message : 'Network request failed.'
     );
+  } finally {
+    clearTimeout(timeoutId);
   }
 
   if (!response.ok) {
@@ -210,6 +301,33 @@ export async function request<TResponse>(
     const apiError = new ApiError(response.status, code, message);
 
     if (requiresAuth && !isRetry && isInvalidAccessTokenError(apiError)) {
+      // CASE 1 - a different identity now owns the store.
+      //
+      // `attemptTokenRefresh` and the retry both read the LIVE token store, so
+      // recovering here would rotate SOMEBODY ELSE'S session and re-send this
+      // request with THEIR access token: a like, a watch position or an account
+      // mutation issued by user A committed to user B's account, with both
+      // sides looking like ordinary successful requests. There is nothing to
+      // recover - this 401 belongs to a session that no longer exists.
+      if (getSessionGeneration() !== sentSessionGeneration) {
+        throw apiError;
+      }
+
+      // CASE 2 - same identity, but the token moved while we were in flight.
+      //
+      // A sibling request hit the same expiry, refreshed, and the store already
+      // holds a working pair. Refreshing again would spend the rotated refresh
+      // token for nothing; the right move is simply to retry with what is now
+      // current. Skipping this used to strand every concurrent request of a
+      // launch-with-expired-token - including the entitlement fetch, which
+      // fails safe to isPremium:false and would latch a paying subscriber out
+      // of their own premium episodes for the rest of the session.
+      if (readAccessToken() !== sentAccessToken) {
+        return request<TResponse>(path, options, config, true);
+      }
+
+      // CASE 3 - same identity, same token: we are the first to notice. Refresh
+      // (single-flight, so concurrent 401s share one rotation) and retry once.
       const refreshed = await attemptTokenRefresh();
 
       if (refreshed) {

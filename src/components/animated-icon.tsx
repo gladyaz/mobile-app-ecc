@@ -8,7 +8,20 @@ import { scheduleOnRN } from 'react-native-worklets';
 const INITIAL_SCALE_FACTOR = Dimensions.get('screen').height / 90;
 const DURATION = 600;
 
-export function AnimatedSplashOverlay() {
+type AnimatedSplashOverlayProps = {
+  /**
+   * Called once, right before this overlay unmounts itself (i.e. right when
+   * the brand-transition animation finishes and whatever is mounted
+   * underneath becomes visible). Optional and purely additive: every
+   * existing call site that omits it gets byte-identical behavior to
+   * before. Added for the startup gate (`app/_layout.tsx`) to know when the
+   * native-splash-to-JS handoff has actually completed, without duplicating
+   * this component's own hide/animate timing.
+   */
+  onHidden?: () => void;
+};
+
+export function AnimatedSplashOverlay({ onHidden }: AnimatedSplashOverlayProps = {}) {
   const [animate, setAnimate] = useState(false);
   const [visible, setVisible] = useState(true);
 
@@ -40,7 +53,16 @@ export function AnimatedSplashOverlay() {
       entering={splashKeyframe.duration(DURATION).withCallback((finished) => {
         'worklet';
         if (finished) {
+          // `setVisible(false)` first: it targets THIS component, which is
+          // still mounted at this point. `onHidden` second: it typically
+          // tells a parent to stop rendering this component at all (see
+          // `app/_layout.tsx`), which - if this were called first - could
+          // unmount it before the second scheduled call below runs,
+          // producing a "state update on an unmounted component" warning.
           scheduleOnRN(setVisible, false);
+          if (onHidden) {
+            scheduleOnRN(onHidden);
+          }
         }
       })}
       style={styles.splashOverlay}>

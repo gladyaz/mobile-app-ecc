@@ -1,28 +1,50 @@
 import { Image } from 'expo-image';
 import { router, useLocalSearchParams } from 'expo-router';
-import { useState } from 'react';
+import { useMemo, useState } from 'react';
 import { ActivityIndicator, Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
 
 import { PremiumPreviewModal } from '@/components/premium-preview-modal';
 import { SeriesEpisodeRow } from '@/components/series-episode-row';
 import { FontFamily, Palette, Radius } from '@/constants/theme';
-import { useVideoCatalog } from '@/features/videos/video-catalog-provider';
+import { useSeriesDetail } from '@/features/series/use-series-catalog';
+import { nextVideoRequestId } from '@/features/videos/video-request-id';
 import { trackEvent } from '@/services/analytics/analytics-queue';
-import { getSeriesById } from '@/services/videos/series-service';
+import { isPremiumExperienceEnabled } from '@/services/config/v1-scope';
+import { toEpisode } from '@/services/videos/series-service';
 import { useEntitlement } from '@/stores/entitlement';
+import { useTranslation } from '@/stores/language';
 import { useSeriesProgress } from '@/stores/series-progress';
 import type { Episode } from '@/types/series';
 
 export default function SeriesDetailScreen() {
+  const { t } = useTranslation();
   const { id } = useLocalSearchParams<{ id: string }>();
-  const { videos, isLoading, error, refresh } = useVideoCatalog();
+  // Fetches by id on its own. A cold deep link into /series/<id> renders
+  // exactly like a tap from Discover - nothing here reads Discover state.
+  const { data: series, isLoading, error, isNotFound, refresh, recoverCover } =
+    useSeriesDetail(id);
   const { getProgress } = useSeriesProgress();
   const { isPremium } = useEntitlement();
-  const series = getSeriesById(videos, id);
+  const episodes = useMemo(() => (series?.episodes ?? []).map(toEpisode), [series]);
   const [isPremiumModalVisible, setIsPremiumModalVisible] = useState(false);
+  /**
+   * Keyed by the URL that failed, exactly like the Discover poster's latch, so
+   * a replaced or re-signed cover renders without any user action while the
+   * URL that just failed is not re-requested. Declared here, above the early
+   * returns below, because hook order must not depend on the load state.
+   */
+  const [failedCoverUrl, setFailedCoverUrl] = useState<string | null>(null);
 
   const handleSelectEpisode = (episode: Episode) => {
-    if (episode.accessType === 'premium' && !isPremium) {
+    // V1 IS FREE + ADS: no episode is locked from this screen. The premium
+    // branch below is the CLIENT-SIDE lock, and in a build with no way to
+    // obtain premium it can only ever be a dead end - a tap that opens a
+    // dialog explaining a tier the viewer cannot get. Gated, not deleted:
+    // playback authorization still belongs to the backend either way, so
+    // letting the tap through does not grant anything. It routes to the feed,
+    // which asks the server and renders the server's real answer.
+    // See services/config/v1-scope.ts.
+    if (isPremiumExperienceEnabled() && episode.accessType === 'premium' && !isPremium) {
       trackEvent('premium_gate_hit', {
         videoId: episode.videoId,
         seriesId: episode.seriesId,
@@ -39,7 +61,14 @@ export default function SeriesDetailScreen() {
       episodeNumber: episode.episodeNumber,
       source: 'series-detail',
     });
-    router.push({ pathname: '/', params: { videoId: episode.videoId } });
+    // The video id is what the feed aligns to; the request id is what tells
+    // the feed this is a NEW selection rather than the param of an earlier one
+    // still sitting on the route - which is what makes picking the same
+    // episode twice work.
+    router.push({
+      pathname: '/',
+      params: { videoId: episode.videoId, videoRequestId: nextVideoRequestId() },
+    });
   };
 
   const handleBack = () => {
@@ -51,7 +80,7 @@ export default function SeriesDetailScreen() {
     router.replace('/');
   };
 
-  if (isLoading && videos.length === 0) {
+  if (isLoading) {
     return (
       <View style={[styles.container, styles.centerState]}>
         <ActivityIndicator color={Palette.primary} size="large" />
@@ -62,42 +91,50 @@ export default function SeriesDetailScreen() {
   if (error) {
     return (
       <View style={[styles.container, styles.centerState]}>
-        <Text style={styles.stateTitle}>Series gagal dimuat.</Text>
+        <Text style={styles.stateTitle}>{t('series.loadError')}</Text>
         <Pressable
           accessibilityRole="button"
           onPress={refresh}
           style={({ pressed }) => [styles.retryButton, pressed && styles.buttonPressed]}>
-          <Text style={styles.retryButtonText}>Retry</Text>
+          <Text style={styles.retryButtonText}>{t('common.retry')}</Text>
         </Pressable>
       </View>
     );
   }
 
-  if (!series) {
+  if (isNotFound || !series) {
     return (
       <View style={[styles.container, styles.centerState]}>
-        <Text style={styles.stateTitle}>Series tidak ditemukan.</Text>
+        <Text style={styles.stateTitle}>{t('series.notFound')}</Text>
         <Pressable
           accessibilityRole="button"
           onPress={handleBack}
           style={({ pressed }) => [styles.retryButton, pressed && styles.buttonPressed]}>
-          <Text style={styles.retryButtonText}>Back</Text>
+          <Text style={styles.retryButtonText}>{t('common.back')}</Text>
         </Pressable>
       </View>
     );
   }
 
-  const firstFreeEpisode = series.episodes.find(
+  const firstFreeEpisode = episodes.find(
     (episode) => episode.accessType === 'free' && episode.isAvailable
   );
-  const firstPlayableEpisode = series.episodes.find(
-    (episode) => episode.isAvailable && (episode.accessType === 'free' || isPremium)
+  // The primary "Play" target. With the premium experience off, availability
+  // is the only condition - skipping premium episodes here would hide a
+  // playable episode behind a tier this build does not sell.
+  const firstPlayableEpisode = episodes.find(
+    (episode) =>
+      episode.isAvailable &&
+      (!isPremiumExperienceEnabled() || episode.accessType === 'free' || isPremium)
   );
   const progress = getProgress(series.id);
   const continueEpisode = progress
-    ? series.episodes.find((episode) => episode.videoId === progress.lastWatchedVideoId)
+    ? episodes.find((episode) => episode.videoId === progress.lastWatchedVideoId)
     : undefined;
   const primaryPlaybackEpisode = continueEpisode ?? firstPlayableEpisode;
+  // Hoisted so the failure handler closes over a value TypeScript has already
+  // narrowed to a string, instead of re-reading a nullable property.
+  const { coverUrl } = series;
 
   return (
     <ScrollView style={styles.container} contentContainerStyle={styles.content}>
@@ -105,18 +142,36 @@ export default function SeriesDetailScreen() {
         accessibilityRole="button"
         onPress={handleBack}
         style={({ pressed }) => [styles.backButton, pressed && styles.buttonPressed]}>
-        <Text style={styles.backButtonText}>Back</Text>
+        <Text style={styles.backButtonText}>{t('common.back')}</Text>
       </Pressable>
 
-      <Image contentFit="cover" source={{ uri: series.coverUrl }} style={styles.cover} />
+      {/*
+        A null coverUrl is authoritative "no artwork" and gets the empty
+        surface immediately - no request, nothing to recover. A cover that
+        FAILS is a presigned URL that may simply have expired, so it falls back
+        to the same surface and asks for one bounded `GET /series/:id`. Detail
+        never refetches the catalog to fix its own cover.
+      */}
+      {coverUrl !== null && failedCoverUrl !== coverUrl ? (
+        <Image
+          contentFit="cover"
+          onError={() => {
+            setFailedCoverUrl(coverUrl);
+            recoverCover(coverUrl);
+          }}
+          source={{ uri: coverUrl }}
+          style={styles.cover}
+          testID="series-detail-cover"
+        />
+      ) : (
+        <View style={styles.cover} />
+      )}
 
       <View style={styles.metaRow}>
-        <Text style={styles.category}>{series.category}</Text>
-        <Text style={styles.channel}>{series.channelName}</Text>
+        <Text style={styles.category}>{series.category ?? ''}</Text>
       </View>
       <Text style={styles.title}>{series.title}</Text>
-      <Text style={styles.episodeCount}>{series.episodeCount} episode</Text>
-      <Text style={styles.description}>{series.description}</Text>
+      <Text style={styles.episodeCount}>{t('series.episodeCount', { count: episodes.length })}</Text>
 
       {primaryPlaybackEpisode ? (
         <Pressable
@@ -124,22 +179,26 @@ export default function SeriesDetailScreen() {
           onPress={() => handleSelectEpisode(primaryPlaybackEpisode)}
           style={({ pressed }) => [styles.playButton, pressed && styles.buttonPressed]}>
           <Text style={styles.playButtonText}>
-            {continueEpisode ? 'Lanjutkan Menonton' : 'Mulai Menonton'}
+            {continueEpisode ? t('series.continueWatching') : t('series.startWatching')}
           </Text>
         </Pressable>
       ) : null}
 
-      <Text style={styles.sectionTitle}>Episodes</Text>
+      <Text style={styles.sectionTitle}>{t('series.episodes')}</Text>
       <View style={styles.episodeList}>
-        {series.episodes.length === 0 ? (
-          <Text style={styles.emptyText}>Belum ada episode tersedia.</Text>
+        {episodes.length === 0 ? (
+          <Text style={styles.emptyText}>{t('series.noEpisodes')}</Text>
         ) : (
-          series.episodes.map((episode) => (
+          episodes.map((episode) => (
             <SeriesEpisodeRow
               episode={episode}
               isCurrentlyPlaying={episode.videoId === progress?.lastWatchedVideoId}
               key={episode.videoId}
               onPress={() => handleSelectEpisode(episode)}
+              // The SAME cover the header renders, and only while it is still
+              // believed good: once `onError` above latches it, every row stops
+              // retrying that dead URL and falls through to its own placeholder.
+              seriesCoverUrl={failedCoverUrl === coverUrl ? null : coverUrl}
             />
           ))
         )}
@@ -224,11 +283,6 @@ const styles = StyleSheet.create({
     fontFamily: FontFamily.bold,
     color: Palette.primaryHover,
   },
-  channel: {
-    fontSize: 13,
-    fontFamily: FontFamily.regular,
-    color: Palette.textSecondary,
-  },
   title: {
     marginTop: 8,
     paddingHorizontal: 20,
@@ -243,14 +297,6 @@ const styles = StyleSheet.create({
     fontSize: 14,
     fontFamily: FontFamily.bold,
     color: Palette.textMuted,
-  },
-  description: {
-    marginTop: 10,
-    paddingHorizontal: 20,
-    fontSize: 15,
-    lineHeight: 22,
-    fontFamily: FontFamily.regular,
-    color: Palette.textSecondary,
   },
   playButton: {
     marginTop: 16,

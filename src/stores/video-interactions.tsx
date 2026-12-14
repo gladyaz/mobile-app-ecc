@@ -17,6 +17,7 @@ import {
   unlikeVideo,
   unsaveVideo,
 } from '@/services/interactions/interactions-service';
+import { isDemoMode } from '@/services/demo/demo-mode';
 import { getItem, removeItem, setItem, STORAGE_KEYS } from '@/services/storage/local-storage';
 import { useAuth } from '@/stores/auth';
 import type { UserInteraction } from '@/types/interaction';
@@ -87,6 +88,16 @@ const VIDEO_INTERACTIONS_SYNCED_STORAGE_VERSION = 1;
 type PersistedVideoInteractionsSyncFlag = {
   readonly hasSynced: boolean;
 };
+
+/**
+ * How many times the one-time first-login merge may be attempted in a single
+ * session before it is left for the next cold start. Two is a blip's worth of
+ * tolerance, not a reconnection strategy.
+ */
+const MAX_MERGE_ATTEMPTS = 2;
+
+/** Long enough for a transient failure to clear, short enough to still matter. */
+const MERGE_RETRY_DELAY_MS = 5000;
 
 const MAX_SYNC_ATTEMPTS = 5;
 const RETRY_BACKOFF_BASE_MS = 1000;
@@ -208,7 +219,12 @@ async function runInteractionDrainLoop(params: DrainLoopParams, epochAtStart: nu
 
     const authNow = authRef.current;
 
-    if (!authNow.isAuthenticated || !authNow.isAuthHydrated) {
+    // Demo builds sign in locally against no backend, so `isAuthenticated`
+    // is true but the token is synthetic and there is nothing to sync to.
+    // Stopping here (rather than earlier) keeps likes and saves on their
+    // normal local-first path - they are still written to AsyncStorage and
+    // still survive a relaunch; only the network half is skipped.
+    if (isDemoMode() || !authNow.isAuthenticated || !authNow.isAuthHydrated) {
       break;
     }
 
@@ -216,9 +232,31 @@ async function runInteractionDrainLoop(params: DrainLoopParams, epochAtStart: nu
 
     try {
       await executeInteractionSyncCommand(command);
+
+      // RE-CHECKED AFTER THE AWAIT, not just before it. The check at the top
+      // of the loop proves the identity was still ours when the request was
+      // SENT; it says nothing about the moment the response lands. A sign-out
+      // and sign-in during that window replaces `queueRef.current` with the
+      // new session's queue, while `queueKey` still names the previous user's
+      // storage slot - so slicing and persisting here would drop the NEW
+      // user's first like/save and write their remaining queue under the OLD
+      // user's key, to be replayed under the old user's token at their next
+      // sign-in. Abandoning the result is safe: the command was not removed
+      // from any queue, so it survives to be retried by whoever owns it.
+      if (sessionEpochRef.current !== epochAtStart) {
+        return;
+      }
+
       queueRef.current = queueRef.current.slice(1);
       await persistInteractionQueue(queueKey, queueRef.current);
     } catch {
+      // Same window, same reason - see the success path above. The failure
+      // path is if anything worse: it re-heads the stale command into
+      // whatever queue is live now.
+      if (sessionEpochRef.current !== epochAtStart) {
+        return;
+      }
+
       const attempts = command.attempts + 1;
 
       if (attempts >= MAX_SYNC_ATTEMPTS) {
@@ -334,7 +372,20 @@ export function VideoInteractionsProvider({ children }: PropsWithChildren) {
 
   const queueRef = useRef<InteractionSyncCommand[]>([]);
   const isDrainingRef = useRef(false);
+  const mergeRetryTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const hasMergeStartedRef = useRef(false);
+  /**
+   * Re-triggers the first-login merge after a failed remote pull.
+   *
+   * Releasing `hasMergeStartedRef` alone is NOT a retry: every other dependency
+   * of the merge effect is stable for the life of a session, so nothing would
+   * ever re-run it and the account's likes and saves would stay unpulled until
+   * the next cold start. Bumping this state is what actually schedules another
+   * attempt, and it is bounded so an offline device does not re-drive it
+   * forever - the synced flag was never written, so the next launch retries.
+   */
+  const mergeAttemptsRef = useRef(0);
+  const [mergeAttempt, setMergeAttempt] = useState(0);
   // Bumped on every identity change to invalidate any in-flight retry
   // `setTimeout`/hydration-in-flight from a previous identity, so stale work
   // can never apply itself against a new identity.
@@ -434,6 +485,14 @@ export function VideoInteractionsProvider({ children }: PropsWithChildren) {
 
     identityKeyRef.current = identityKey;
     sessionEpochRef.current += 1;
+
+    // A merge retry scheduled for the previous identity must not fire under
+    // this one - it would re-run the merge for an account that never failed.
+    if (mergeRetryTimeoutRef.current !== null) {
+      clearTimeout(mergeRetryTimeoutRef.current);
+      mergeRetryTimeoutRef.current = null;
+    }
+
     const epochAtStart = sessionEpochRef.current;
     isDrainingRef.current = false;
     hasMergeStartedRef.current = false;
@@ -534,10 +593,35 @@ export function VideoInteractionsProvider({ children }: PropsWithChildren) {
       } catch (error) {
         if (__DEV__) {
           console.warn(
-            '[VideoInteractions] Failed to fetch remote interactions for first-login merge.',
+            '[VideoInteractions] Failed to fetch remote interactions for first-login merge; ' +
+              'aborting the merge so it can be retried.',
             error
           );
         }
+
+        // ABORT, rather than continue with an empty list. Continuing would
+        // make a failed pull indistinguishable from "this account has liked
+        // and saved nothing", and the two lead to opposite outcomes: every
+        // local entry would look like it needs a convergence push, and then
+        // `hasSynced` would be set - permanently - so this device would never
+        // pull the account's real likes and saves again. One failed request
+        // at first login would leave the Saved tab empty for good on that
+        // install.
+        //
+        // Releasing the started-flag lets the effect run again; bumping the
+        // attempt counter is what makes it actually re-run, since none of its
+        // other dependencies ever change within a session.
+        hasMergeStartedRef.current = false;
+
+        if (mergeAttemptsRef.current < MAX_MERGE_ATTEMPTS - 1) {
+          mergeAttemptsRef.current += 1;
+
+          mergeRetryTimeoutRef.current = setTimeout(() => {
+            setMergeAttempt((attempt) => attempt + 1);
+          }, MERGE_RETRY_DELAY_MS);
+        }
+
+        return;
       }
 
       // A newer identity change superseded this one mid-flight - discard
@@ -612,6 +696,7 @@ export function VideoInteractionsProvider({ children }: PropsWithChildren) {
     commitInteractions,
     persistInteractions,
     identityKey,
+    mergeAttempt,
   ]);
 
   const getInteraction = useCallback(
